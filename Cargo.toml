@@ -95,6 +95,9 @@ debug = true
 lto = "off"
 opt-level = 1      # some optimization even in dev, bare metal needs it
 
+[profile.dev.package.esp-storage]
+opt-level = 3
+
 [profile.release]
 codegen-units = 1
 debug = 2

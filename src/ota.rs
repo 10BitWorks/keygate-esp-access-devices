@@ -30,6 +30,7 @@ use embedded_storage::nor_flash::NorFlash;
 use embedded_storage::ReadStorage;
 use esp_storage::FlashStorage;
 
+use crate::flash_dev::{self, FLASH};
 use crate::ota_probation::{self, MarkerState};
 
 /// Static buffer for 4KB otadata sector operations, avoiding stack allocation.
@@ -120,6 +121,17 @@ struct Rx {
 
 static RX: Mutex<CriticalSectionRawMutex, Option<Rx>> = Mutex::new(None);
 
+/// Check if an OTA receive session is currently active (used to interlock multi-sector store maintenance).
+pub async fn ota_rx_active() -> bool {
+    RX.lock().await.is_some()
+}
+
+/// Streaming transfer CRC32 — zlib-compatible so the host script's
+/// `zlib.crc32` matches byte-for-byte.
+pub fn crc32(data: &[u8]) -> u32 {
+    crc32_update(0, data)
+}
+
 /// Status messages for `access/<id>/ota/status` (drained by the MQTT task).
 pub static STATUS_OUTBOUND: embassy_sync::channel::Channel<
     CriticalSectionRawMutex,
@@ -134,12 +146,9 @@ fn status(msg: &str) {
     let _ = write!(s, "{}", msg);
     let _ = STATUS_OUTBOUND.try_send(s);
 }
-static FLASH: Mutex<CriticalSectionRawMutex, Option<FlashStorage<'static>>> =
-    Mutex::new(None);
-
-/// Hand the flash peripheral to the OTA module (once, from `main`).
+/// Hand the flash peripheral to the shared flash driver (once, from `main`).
 pub async fn init_flash(flash: FlashStorage<'static>) {
-    *FLASH.lock().await = Some(flash);
+    flash_dev::init(flash).await;
 }
 
 /// Decode the otadata sector: highest valid entry across both 4KB sectors
@@ -148,11 +157,11 @@ pub async fn init_flash(flash: FlashStorage<'static>) {
 /// Validity is the bootloader's rule: `seq != 0xFFFFFFFF && stored == entry_crc(seq)`,
 /// where the CRC covers only the 4 seq bytes. Returns the boot seq of the RUNNING
 /// image (default 1 => ota_0).
-fn current_seq(flash: &mut FlashStorage) -> u32 {
+async fn current_seq() -> u32 {
     let mut e0 = [0u8; 32];
     let mut e1 = [0u8; 32];
-    let _ = flash.read(OTADATA_OFF, &mut e0);
-    let _ = flash.read(OTADATA_OFF + 0x1000, &mut e1);
+    let _ = flash_dev::read(OTADATA_OFF, &mut e0).await;
+    let _ = flash_dev::read(OTADATA_OFF + 0x1000, &mut e1).await;
     let mut best: Option<u32> = None;
     for e in [&e0, &e1] {
         let seq = u32::from_le_bytes(e[0..4].try_into().unwrap());
@@ -178,13 +187,7 @@ pub async fn on_meta(payload: &[u8]) {
         crate::blog!("ota meta: bad size {}", meta.size);
         return;
     }
-    let mut flash_guard = FLASH.lock().await;
-    let Some(flash) = flash_guard.as_mut() else {
-        println!("[ota] flash not initialized");
-        crate::blog!("ota: flash not initialized");
-        return;
-    };
-    let cur = current_seq(flash);
+    let cur = current_seq().await;
     let target_seq = cur + 1;
     let target_idx = ((target_seq - 1) % 2) as usize;
     let (target_off, target_len) = OTA_SLOTS[target_idx];
@@ -224,10 +227,6 @@ pub async fn on_data(payload: &[u8]) {
     }
     let off = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
     let chunk = &payload[4..];
-    let mut guard = FLASH.lock().await;
-    let Some(flash) = guard.as_mut() else {
-        return;
-    };
     let mut state = RX.lock().await;
     let Some(rx) = state.as_mut() else {
         return;
@@ -253,7 +252,7 @@ pub async fn on_data(payload: &[u8]) {
         return;
     }
     let pos = rx.target_off + rx.written;
-    if flash.write(pos, chunk).is_err() {
+    if flash_dev::write_paced(pos, chunk).await.is_err() {
         println!("[ota] write failed @{}", pos);
         crate::blog!("ota: write failed @{}", pos);
         *state = None;
@@ -275,10 +274,6 @@ const ERASE_BATCH: u32 = 1;
 
 /// Returns true when no batched erase is pending.
 pub async fn erase_tick() -> bool {
-    let mut guard = FLASH.lock().await;
-    let Some(flash) = guard.as_mut() else {
-        return true;
-    };
     let mut state = RX.lock().await;
     let Some(rx) = state.as_mut() else {
         return true;
@@ -292,7 +287,7 @@ pub async fn erase_tick() -> bool {
             status("receiving: erase complete — send data");
             return true;
         }
-        let r = flash.erase(rx.erase_next, rx.erase_next + SECTOR);
+        let r = flash_dev::erase_sector_paced(rx.erase_next).await;
         if r.is_err() {
             status("erase failed — transfer aborted");
             println!("[ota] erase failed at {:#x}", rx.erase_next);
