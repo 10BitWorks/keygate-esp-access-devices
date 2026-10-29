@@ -35,7 +35,24 @@ pub enum LogTier {
 pub const LOG_LINE_MAX: usize = 192;
 #[cfg(not(target_arch = "xtensa"))]
 pub const LOG_LINE_MAX: usize = 256;
-/// Ring capacity in lines: 256 × 256 B = 64 KiB static.
+/// Ring capacity in lines.
+///
+/// 128 × ~204 B ≈ 26 KiB static on xtensa-esp32; 256 × ~260 B ≈ 65 KiB on
+/// all other targets (C6 has DRAM to spare).
+///
+/// INCIDENT ef9a05d (2026-10-29, production door, first boot): with 256
+/// lines the xtensa `.bss` grew so large that the linker-residual main
+/// stack (esp-hal's `stack.x` pins `_stack_start` at dram_seg end; the
+/// stack is whatever remains after `.data`+`.bss` = 188.3 KiB of the
+/// 192 KiB dram_seg) collapsed to 3,756 B. esp-rtos runs the ENTIRE app
+/// on that stack, and the early-boot probation flash op overflowed it
+/// onto the DBREAK stack-guard watchpoint → "Detected a write to the
+/// stack guard value on ProCpu" boot-panic loop. 128 lines frees 26 KiB
+/// (stack ≈ 29.9 KiB). Do NOT raise this on xtensa without re-checking
+/// the linked stack size — the boot banner logs it (`main stack: N B`).
+#[cfg(target_arch = "xtensa")]
+pub const QUEUE_CAP: usize = 128;
+#[cfg(not(target_arch = "xtensa"))]
 pub const QUEUE_CAP: usize = 256;
 /// Live-stream channel capacity in lines (drained every MQTT pump pass,
 /// which is bounded to ≥100 ms — bursts self-limit).
@@ -54,6 +71,11 @@ pub struct LogRing {
     head: usize,
     count: usize,
 }
+
+/// Compile-time budget: the static ring must never again squeeze the
+/// xtensa main stack (incident ef9a05d — see [`QUEUE_CAP`]). 32 KiB ceiling.
+#[cfg(target_arch = "xtensa")]
+const _: () = assert!(core::mem::size_of::<LogRing>() <= 32 * 1024);
 
 impl LogRing {
     pub const fn new() -> Self {

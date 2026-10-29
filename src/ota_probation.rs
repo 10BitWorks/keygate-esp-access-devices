@@ -452,6 +452,66 @@ mod tests {
         assert_eq!(next_bitmap(b4), None);
     }
 
+    /// Incident ef9a05d (door boot loop): the attempt counter only advances
+    /// when record_attempt's increment PERSISTS before any panic — the door
+    /// looped at 1/3 because the stack panic killed the firmware inside
+    /// record_attempt, before the otadata rewrite. This test walks the exact
+    /// main.rs boot decision tree across three simulated boots — decode →
+    /// advance bitmap (as record_attempt does) → re-decode — and proves the
+    /// third boot trips should_rollback and that the rollback entry flips
+    /// slot parity and is marker-free.
+    #[test]
+    fn test_boot_loop_three_attempts_then_rollback() {
+        let seq = 5u32;
+        let mut entry = [0xFFu8; 32];
+        entry[0..4].copy_from_slice(&seq.to_le_bytes());
+        stamp_pending_marker(&mut entry);
+        entry[24..28].copy_from_slice(&2u32.to_le_bytes());
+        entry[28..32].copy_from_slice(&entry_crc(seq).to_le_bytes());
+
+        for expected in 1..=3u32 {
+            let state = decode_marker(&entry);
+            let MarkerState::Pending { attempts } = state else {
+                panic!("boot {expected}: marker must stay pending");
+            };
+            // main.rs gate: no rollback while fewer than 3 attempts are
+            // recorded (threshold checked on the RECORDED count, so the
+            // rollback fires on the boot AFTER the third recording).
+            assert!(
+                !should_rollback(&state),
+                "boot {expected}: rollback must not trip before 3 recorded attempts"
+            );
+            // main.rs banner value: "probation pending — attempt {}/3".
+            assert_eq!(attempts + 1, expected);
+            // ota::record_attempt: advance the bitmap, persist (entry bytes).
+            let bitmap: [u8; 4] = entry[12..16].try_into().unwrap();
+            let next = next_bitmap(bitmap).expect("attempt slot available");
+            entry[12..16].copy_from_slice(&next);
+        }
+
+        // Boot 4: three attempts persisted — boot_check decodes
+        // Pending{attempts:3} and main.rs takes the should_rollback branch.
+        let state = decode_marker(&entry);
+        assert_eq!(state, MarkerState::Pending { attempts: 3 });
+        assert!(should_rollback(&state), "fourth boot must roll back");
+
+        // The entry stayed bootloader-valid throughout (CRC spans [0..4) only).
+        let stored = u32::from_le_bytes(entry[28..32].try_into().unwrap());
+        assert_eq!(stored, entry_crc(seq));
+
+        // Boot 3 fired should_rollback → ota::write_rollback writes seq+1
+        // into the other sector: parity flip selects the OLD slot.
+        let rb = rollback_entry_32(seq);
+        let rb_seq = u32::from_le_bytes(rb[0..4].try_into().unwrap());
+        assert_eq!(rb_seq, seq.wrapping_add(1));
+        assert_ne!((rb_seq - 1) % 2, (seq - 1) % 2, "slot parity must flip");
+        // Rollback entry is marker-free (no probation on the known-good
+        // image) and bootloader-valid.
+        assert_eq!(decode_marker(&rb), MarkerState::Absent);
+        let rb_crc = u32::from_le_bytes(rb[28..32].try_into().unwrap());
+        assert_eq!(rb_crc, entry_crc(rb_seq));
+    }
+
     #[test]
     fn test_bitmap_rmw_legality_only_clears_bits() {
         let mut cur = [0xFFu8; 4];

@@ -1010,6 +1010,28 @@ mod tests {
         assert_eq!(store.outbox_count(), 0);
     }
 
+    /// Incident ef9a05d door power-on state: the keygate partition at
+    /// 0x3A2000 is ERASED (all 0xFF — the door's old flash never had a
+    /// written keygate partition). Fresh init must take the benign path AND
+    /// actually persist the default header to flash: the door's first boot
+    /// on the fixed image runs exactly this path.
+    #[test]
+    fn test_fresh_init_persists_header_to_blank_flash() {
+        let flash = MockFlash::new(KEYGATE_SIZE as usize);
+        let store = KeygateStore::init(flash).expect("init store");
+        assert_eq!(store.boot_status(), BootRecoveryStatus::FreshInitialized);
+
+        // The header write really landed in flash, not just RAM state:
+        // magic + format_v at sector 0, and the persisted bytes decode.
+        let magic = u32::from_le_bytes(store.flash.data[0..4].try_into().unwrap());
+        assert_eq!(magic, HEADER_MAGIC);
+        let format_v = u16::from_le_bytes(store.flash.data[4..6].try_into().unwrap());
+        assert_eq!(format_v, HEADER_FORMAT_V);
+        let decoded = PartitionHeader::decode(&store.flash.data[0..64]);
+        assert!(decoded.is_some(), "persisted header must decode");
+        assert!(decoded.unwrap().masters.iter().all(|m| m.version == 0));
+    }
+
     #[test]
     fn test_boot_recovery_branch_a_header_corruption() {
         let mut flash = MockFlash::new(KEYGATE_SIZE as usize);

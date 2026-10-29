@@ -117,6 +117,22 @@ async fn main(spawner: Spawner) -> ! {
         env!("KEYGATE_GIT_SHA")
     );
 
+    // Main-stack headroom: esp-rtos runs the entire app (this main task and
+    // everything it awaits) on the linker `.stack`, whose size is whatever
+    // dram_seg has left after .data/.bss. ef9a05d shipped with 3,756 B and
+    // panicked on the DBREAK stack-guard watchpoint at the first probation
+    // flash op (boot loop at the door). This line makes the size visible on
+    // every boot — serial AND the diag ring/MQTT flush — so a future squeeze
+    // is caught in the first bench capture, not at the door.
+    unsafe extern "C" {
+        static _stack_start_cpu0: u8;
+        static _stack_end_cpu0: u8;
+    }
+    let main_stack_bytes = unsafe {
+        (&raw const _stack_start_cpu0 as usize) - (&raw const _stack_end_cpu0 as usize)
+    };
+    crate::blog!("main stack: {} B", main_stack_bytes);
+
     // 1. Initialize heap allocator (72 KiB).
     esp_alloc::heap_allocator!(size: 72 * 1024);
 
