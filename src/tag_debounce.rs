@@ -52,6 +52,10 @@ pub struct TapEvent {
     pub uid_len: u8,
     /// SAK (Select Acknowledge) byte from tag selection.
     pub sak: u8,
+    /// ATQA (Answer To Request type A) word.
+    pub atqa: u16,
+    /// Whether UID was truncated because card presented > 7 byte UID.
+    pub uid_truncated: bool,
 }
 
 /// Tag observation input supplied per poll cycle.
@@ -59,6 +63,8 @@ pub struct TapEvent {
 pub struct TagObservation<'a> {
     pub uid: &'a [u8],
     pub sak: u8,
+    pub atqa: u16,
+    pub uid_truncated: bool,
 }
 
 impl<'a> TagObservation<'a> {
@@ -68,6 +74,8 @@ impl<'a> TagObservation<'a> {
         Self {
             uid: &tag.uid[..len],
             sak: tag.sak,
+            atqa: tag.atqa,
+            uid_truncated: tag.uid_truncated,
         }
     }
 }
@@ -122,6 +130,8 @@ impl TagDebounce {
                     uid,
                     uid_len,
                     sak: obs.sak,
+                    atqa: obs.atqa,
+                    uid_truncated: obs.uid_truncated,
                 })
             }
             (State::Idle, None) => None,
@@ -186,14 +196,20 @@ mod tests {
             1 => TagObservation {
                 uid: &[0x04, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
                 sak: 0x20,
+                atqa: 0x0344,
+                uid_truncated: false,
             },
             2 => TagObservation {
                 uid: &[0x04, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
                 sak: 0x20,
+                atqa: 0x0344,
+                uid_truncated: false,
             },
             _ => TagObservation {
                 uid: &[0x12, 0x34, 0x56, 0x78],
                 sak: 0x08,
+                atqa: 0x0004,
+                uid_truncated: false,
             },
         }
     }
