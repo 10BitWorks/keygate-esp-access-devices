@@ -11,8 +11,11 @@
 //!   Double-buffered snapshots: Buffer 0 at 0x1000 (48 KiB), Buffer 1 at 0xD000 (48 KiB).
 //!   Snapshot layout: `roster_gen u64 | entry_count u16 | entries[20B] | crc32 u32`.
 //! - 148 KiB: Outbox Write-Ahead Log (offset 0x19000..0x3E000).
-//!   Record padded to 48 B:
-//!   `magic u16 (0x4B47) | len u16 | type u8 | payload (38B) | crc32 u32 | commit byte (0x00 committed, written LAST)`.
+//!   Record padded to 48 B (esp-storage contract: write address AND length must
+//!   be 4-byte aligned):
+//!   `magic u16 (0x4B47) | len u16 | type u8 | payload (<=27B) | pad | crc32 u32 @40..44 | commit byte @44 | pad 0xFF @45..48`.
+//!   Commit is written LAST as the aligned word `[0x00, 0xFF, 0xFF, 0xFF]` at
+//!   record offset +44: only the commit byte flips 1->0 (flash-legal).
 //!   Capacity: 148 KiB / 48 B = 3,157 records (~3,000 taps).
 //!   FULL => circular overwrite of oldest + seq-gap flag surfaced.
 //! - 8 KiB: Scratch Region (offset 0x3E000..0x40000).
@@ -251,36 +254,44 @@ impl RosterEntry {
 }
 
 /// Header for a roster snapshot buffer:
-/// `roster_gen u64 | entry_count u16` (10 bytes) + entries + `crc32 u32` (4 bytes).
+/// `roster_gen u64 | entry_count u16 | pad u16 (0xFF)` (12 bytes, keeps all
+/// subsequent writes 4-byte aligned) + entries + `crc32 u32` (4 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RosterSnapshotHeader {
     pub roster_gen: u64,
     pub entry_count: u16,
 }
 
-pub const ROSTER_SNAPSHOT_HEADER_SIZE: usize = 10;
+/// 12 bytes: roster_gen u64 + entry_count u16 + pad u16 (0xFF). The pad keeps
+/// entry writes (20 B steps) and the trailing CRC on 4-byte-aligned addresses
+/// per the esp-storage word-write contract.
+pub const ROSTER_SNAPSHOT_HEADER_SIZE: usize = 12;
 
 /// Outbox WAL record payload:
 /// Padded to 48 bytes total:
-/// `magic u16 (2) | len u16 (2) | rec_type u8 (1) | payload (38) | crc32 u32 (4) | commit byte u8 (1)`
-/// = 48 bytes.
+/// `magic u16 (2) | len u16 (2) | rec_type u8 (1) | payload (<=27) | pad | crc32 u32 @40..44 | commit byte @44 | pad 0xFF (3)`
+/// = 48 bytes. The 44-byte data region is written in ONE 4-aligned write; the
+/// commit word `[0x00, 0xFF, 0xFF, 0xFF]` at offset+44 is a second aligned write
+/// that flips only the commit byte (esp-storage word-write contract).
 ///
 /// In payload:
-/// `tap_seq: u64` (8 bytes) + `data: [u8; 30]`.
+/// `tap_seq: u64` (8 bytes) + `data: [u8; PAYLOAD_MAX]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxRecord {
     pub rec_type: u8,
     pub tap_seq: u64,
     pub payload: [u8; 30],
-    pub payload_len: usize, // actual valid length of data in payload (<= 30)
+    pub payload_len: usize, // actual valid length of data in payload (<= PAYLOAD_MAX)
 }
 
 impl OutboxRecord {
-    pub const PAYLOAD_MAX: usize = 30;
+    /// Maximum payload bytes encodable in the 48-B record with the CRC at
+    /// buf[40..44] and the commit byte at buf[44]: 44 - 13 fixed bytes - 4 CRC.
+    pub const PAYLOAD_MAX: usize = 27;
 
     pub fn new(rec_type: u8, tap_seq: u64, data: &[u8]) -> Self {
         let mut payload = [0u8; 30];
-        let len = data.len().min(30);
+        let len = data.len().min(Self::PAYLOAD_MAX);
         payload[..len].copy_from_slice(&data[..len]);
         Self {
             rec_type,
@@ -302,13 +313,14 @@ impl OutboxRecord {
 
         // CRC covers from magic up to end of payload (5 + 8 + payload_len = 13 + payload_len)
         let crc = crc32(&buf[0..13 + self.payload_len]);
-        buf[43..47].copy_from_slice(&crc.to_le_bytes());
-        buf[47] = 0xFF; // Not yet committed
+        buf[40..44].copy_from_slice(&crc.to_le_bytes());
+        buf[44] = 0xFF; // Not yet committed (commit byte = index RECORD_SIZE-4)
+        // buf[45..48] stay 0xFF: erased-value padding of the commit word.
     }
 
     /// Decode from 48-byte buffer. Returns `Some(record)` if committed and CRC matches.
     pub fn decode(buf: &[u8; RECORD_SIZE]) -> Option<Self> {
-        let commit = buf[47];
+        let commit = buf[RECORD_SIZE - 4];
         if commit != 0x00 {
             return None; // Not committed
         }
@@ -317,14 +329,14 @@ impl OutboxRecord {
             return None;
         }
         let total_len = u16::from_le_bytes(buf[2..4].try_into().unwrap()) as usize;
-        if total_len < 8 || total_len > 38 {
+        if total_len < 8 || total_len > 8 + Self::PAYLOAD_MAX {
             return None;
         }
         let rec_type = buf[4];
         let tap_seq = u64::from_le_bytes(buf[5..13].try_into().unwrap());
         let payload_len = total_len - 8;
 
-        let expected_crc = u32::from_le_bytes(buf[43..47].try_into().unwrap());
+        let expected_crc = u32::from_le_bytes(buf[40..44].try_into().unwrap());
         let actual_crc = crc32(&buf[0..13 + payload_len]);
         if expected_crc != actual_crc {
             return None;
@@ -575,8 +587,10 @@ impl<F: RawFlash> KeygateStore<F> {
     /// Append a tap outbox record to the write-ahead log.
     ///
     /// Steps:
-    /// 1. Write record bytes with commit byte 0xFF.
-    /// 2. Write commit byte 0x00 LAST.
+    /// 1. Write the 44-byte record data region (commit position left at 0xFF)
+    ///    in ONE 4-aligned write (esp-storage contract: addr % 4 == 0 && len % 4 == 0).
+    /// 2. Write the commit word `[0x00, 0xFF, 0xFF, 0xFF]` at offset+44 LAST —
+    ///    flips only the commit byte 1->0 (flash-legal), pad bytes stay 0xFF.
     /// 3. Advances `next_tap_seq`.
     /// 4. If outbox is full, circular overwrite oldest record and set `seq_gap_flag = true`.
     pub fn append_record(&mut self, rec_type: u8, data: &[u8]) -> Result<u64, F::Error> {
@@ -594,12 +608,15 @@ impl<F: RawFlash> KeygateStore<F> {
             self.flash.erase_sector(offset)?;
         }
 
-        // 1. Write up to commit byte
-        self.flash.write(offset, &buf[0..RECORD_SIZE - 1])?;
+        // 1. Write the 44-byte data region in one 4-aligned write
+        //    (esp-storage word-write contract: addr AND len multiples of 4).
+        self.flash.write(offset, &buf[0..RECORD_SIZE - 4])?;
 
-        // 2. Commit byte written LAST
-        let commit_byte = [0x00u8];
-        self.flash.write(offset + (RECORD_SIZE as u32 - 1), &commit_byte)?;
+        // 2. Commit word written LAST: flips only the commit byte at index
+        //    RECORD_SIZE-4 (1->0, flash-legal); the three 0xFF pad bytes stay
+        //    erased-value. Address offset+44 is 4-aligned, length 4.
+        let commit_word = [0x00u8, 0xFF, 0xFF, 0xFF];
+        self.flash.write(offset + (RECORD_SIZE as u32 - 4), &commit_word)?;
 
         // Advance sequence and slots
         self.next_tap_seq += 1;
@@ -644,8 +661,8 @@ impl<F: RawFlash> KeygateStore<F> {
 
     /// Write a new roster snapshot to the INACTIVE buffer and atomically flip header.
     ///
-    /// Roster snapshot layout:
-    /// `roster_gen u64 | entry_count u16 | entries[20B] | crc32 u32`
+    /// Roster snapshot layout (all writes 4-byte aligned):
+    /// `roster_gen u64 | entry_count u16 | pad u16 | entries[20B from base+12] | crc32 u32`
     pub fn write_roster_snapshot(
         &mut self,
         roster_gen: u64,
@@ -664,18 +681,20 @@ impl<F: RawFlash> KeygateStore<F> {
             self.flash.erase_sector(target_base + s * SECTOR_SIZE)?;
         }
 
-        // Header: roster_gen u64 + entry_count u16
-        let mut hdr_bytes = [0u8; 10];
+        // Header: roster_gen u64 + entry_count u16 + pad u16 (0xFF).
+        // 12 bytes => len % 4 == 0, and every subsequent entry/CRC address
+        // (base+12+i*20, base+12+n*20) stays 4-byte aligned (esp-storage contract).
+        let mut hdr_bytes = [0xFFu8; ROSTER_SNAPSHOT_HEADER_SIZE];
         hdr_bytes[0..8].copy_from_slice(&roster_gen.to_le_bytes());
         hdr_bytes[8..10].copy_from_slice(&(entries.len() as u16).to_le_bytes());
         self.flash.write(target_base, &hdr_bytes)?;
 
-        // Compute running CRC: starts with header bytes
+        // Compute running CRC: starts with header bytes (incl. 0xFF pad)
         let mut running_crc = crc32(&hdr_bytes);
 
         // Write entries
         let mut entry_buf = [0u8; ROSTER_ENTRY_SIZE];
-        let mut off = target_base + 10;
+        let mut off = target_base + ROSTER_SNAPSHOT_HEADER_SIZE as u32;
         for e in entries {
             e.encode(&mut entry_buf);
             self.flash.write(off, &entry_buf)?;
@@ -702,7 +721,7 @@ impl<F: RawFlash> KeygateStore<F> {
             ROSTER_BUF1_OFFSET
         };
 
-        let mut hdr = [0u8; 10];
+        let mut hdr = [0u8; ROSTER_SNAPSHOT_HEADER_SIZE];
         self.flash.read(base, &mut hdr)?;
 
         let roster_gen = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
@@ -712,10 +731,10 @@ impl<F: RawFlash> KeygateStore<F> {
             return Ok(None);
         }
 
-        // Verify CRC across entire snapshot
+        // Verify CRC across entire snapshot (header incl. 0xFF pad bytes)
         let mut running_crc = crc32(&hdr);
         let mut entry_buf = [0u8; ROSTER_ENTRY_SIZE];
-        let mut off = base + 10;
+        let mut off = base + ROSTER_SNAPSHOT_HEADER_SIZE as u32;
         for _ in 0..entry_count {
             self.flash.read(off, &mut entry_buf)?;
             running_crc = crc32_combine(running_crc, &entry_buf);
@@ -753,7 +772,7 @@ impl<F: RawFlash> KeygateStore<F> {
         }
 
         let mut entry_buf = [0u8; ROSTER_ENTRY_SIZE];
-        let mut off = base + 10;
+        let mut off = base + ROSTER_SNAPSHOT_HEADER_SIZE as u32;
         for _ in 0..entry_count {
             self.flash.read(off, &mut entry_buf)?;
             if &entry_buf[0..7] == uid {
@@ -781,7 +800,7 @@ impl<F: RawFlash> KeygateStore<F> {
             return Ok(None);
         }
 
-        let off = base + 10 + (idx * ROSTER_ENTRY_SIZE) as u32;
+        let off = base + ROSTER_SNAPSHOT_HEADER_SIZE as u32 + (idx * ROSTER_ENTRY_SIZE) as u32;
         let mut entry_buf = [0u8; ROSTER_ENTRY_SIZE];
         self.flash.read(off, &mut entry_buf)?;
         Ok(Some(RosterEntry::decode(&entry_buf)))
@@ -831,9 +850,9 @@ impl<F: RawFlash> KeygateStore<F> {
 
             let mut buf = [0xFFu8; RECORD_SIZE];
             rec.encode_uncommitted(&mut buf);
-            self.flash.write(offset, &buf[0..RECORD_SIZE - 1])?;
-            let commit_byte = [0x00u8];
-            self.flash.write(offset + (RECORD_SIZE as u32 - 1), &commit_byte)?;
+            self.flash.write(offset, &buf[0..RECORD_SIZE - 4])?;
+            let commit_word = [0x00u8, 0xFF, 0xFF, 0xFF];
+            self.flash.write(offset + (RECORD_SIZE as u32 - 4), &commit_word)?;
 
             self.outbox_head_slot = (self.outbox_head_slot + 1) % OUTBOX_RECORD_SLOTS;
             self.outbox_count += 1;
@@ -932,6 +951,13 @@ mod tests {
             let start = offset as usize;
             let end = start + bytes.len();
             if end > self.data.len() {
+                return Err(());
+            }
+            // esp-storage / esp-hal FlashStorage contract mirror: writes must
+            // be 4-byte aligned in BOTH address and length (ESP32 ROM spiflash
+            // word writes). Regression guard for the 2026-10-29 hardware
+            // `[wal] append error` incident — host tests must catch this class.
+            if start % 4 != 0 || bytes.len() % 4 != 0 {
                 return Err(());
             }
             // NOR flash physics: can only transition 1 -> 0 without erase
@@ -1220,5 +1246,42 @@ mod tests {
         let total_flash = 4 * 1024 * 1024; // 4 MB
         assert!(boot_assert_geometry(total_flash));
         assert!(!boot_assert_geometry(KEYGATE_OFF + 0x1000)); // Too small
+    }
+
+    /// esp-storage contract mirror: the mock must reject any write whose
+    /// address or length is not 4-byte aligned — regression guard for the
+    /// 2026-10-29 hardware `[wal] append error` incident (len-47 append write
+    /// + single commit byte at offset+47 both violate the word-write contract).
+    #[test]
+    fn test_mock_flash_rejects_misaligned_writes() {
+        let mut flash = MockFlash::new(KEYGATE_SIZE as usize);
+        assert!(flash.write(2, &[0xABu8; 4]).is_err()); // addr % 4 != 0
+        assert!(flash.write(0, &[0xABu8; 47]).is_err()); // len % 4 != 0 (old append write)
+        assert!(flash.write(47, &[0x00u8]).is_err()); // old commit-byte site
+        assert!(flash.write(4, &[0xABu8; 8]).is_ok()); // aligned write passes
+    }
+
+    /// Commit byte lives at index RECORD_SIZE-4 (44), base of the final
+    /// 4-aligned commit word. Decode must treat that index — not the old
+    /// index 47 — as the commit marker.
+    #[test]
+    fn test_record_commit_byte_position() {
+        let mut buf = [0xFFu8; RECORD_SIZE];
+        let rec = OutboxRecord::new(1, 7, b"payload");
+        rec.encode_uncommitted(&mut buf);
+
+        // Uncommitted: commit position erased, tail pad all 0xFF.
+        assert_eq!(buf[RECORD_SIZE - 4], 0xFF);
+        assert!(OutboxRecord::decode(&buf).is_none());
+
+        // Commit: aligned word [00 FF FF FF] at +44 flips only index 44.
+        let commit_word = [0x00u8, 0xFF, 0xFF, 0xFF];
+        for (i, &b) in commit_word.iter().enumerate() {
+            buf[RECORD_SIZE - 4 + i] &= b;
+        }
+        assert_eq!(buf[RECORD_SIZE - 4], 0x00);
+        let decoded = OutboxRecord::decode(&buf).expect("committed record decodes");
+        assert_eq!(decoded.tap_seq, 7);
+        assert_eq!(&decoded.payload[..decoded.payload_len], b"payload");
     }
 }

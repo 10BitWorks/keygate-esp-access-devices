@@ -400,7 +400,7 @@ pub fn evaluate_tap(
 }
 
 /// Payload format for tap outbox record stored in WAL (rec_type = REC_TYPE_TAP = 0x01).
-/// Padded to ≤ 30 bytes to fit `OutboxRecord::PAYLOAD_MAX`.
+/// Padded to ≤ 27 bytes to fit `OutboxRecord::PAYLOAD_MAX`.
 ///
 /// Layout (25 bytes):
 /// `uid[7] | counter u24 (3B LE) | decision u8 (1=grant, 0=deny) | reason_code u8 | key_version u8 | time_uncertain u8 | now_epoch u32 (4B LE) | reserved[7]`
