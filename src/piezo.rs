@@ -50,6 +50,10 @@ pub enum BeepEvent {
     /// PN532 failed to initialize — the reader is dead and the node is
     /// not guarding the door. Repeated periodically while absent.
     NfcDown,
+    /// Connectivity alarm: Wi-Fi lost > 60s (single low tone: 1200 Hz 80 ms).
+    AlarmWifi,
+    /// Connectivity alarm: Broker down > 120s (double tone: 900 Hz 80 ms).
+    AlarmBroker,
 }
 
 /// A single tone: `(frequency_hz, on_ms)`.
@@ -361,6 +365,11 @@ pub const PATTERN_TABLE: &[(BeepEvent, &[Tone])] = &[
         BeepEvent::NfcDown,
         &[(900, 180), (900, 180), (900, 180)],
     ),
+    // Connectivity alarms (F-fix-c):
+    // Wifi alarm: single low 1200 Hz 80 ms tone.
+    (BeepEvent::AlarmWifi, &[(1200, 80)]),
+    // Broker alarm: double 900 Hz 80 ms tone (separated by TONE_GAP_MS).
+    (BeepEvent::AlarmBroker, &[(900, 80), (900, 80)]),
 ];
 
 /// Look up the feedback pattern for `event`.
@@ -674,7 +683,7 @@ pub use embedded::{PIEZO_CHANNEL, PiezoReceiver, PiezoSender, run};
 mod tests {
     use super::*;
 
-    const ALL_EVENTS: [BeepEvent; 10] = [
+    const ALL_EVENTS: [BeepEvent; 12] = [
         BeepEvent::TagDetected,
         BeepEvent::AuthSent,
         BeepEvent::Granted,
@@ -685,6 +694,8 @@ mod tests {
         BeepEvent::ProvisionFail,
         BeepEvent::Boot,
         BeepEvent::NfcDown,
+        BeepEvent::AlarmWifi,
+        BeepEvent::AlarmBroker,
     ];
 
     #[test]

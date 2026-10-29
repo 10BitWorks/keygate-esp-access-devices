@@ -63,3 +63,12 @@ pub const PROVISION_WINDOW_SECS: u64 = 90;
 /// Claim wait (T7): how long a wildcard claim waits for the verifier's keyed
 /// re-publish before the job fails explicitly.
 pub const CLAIM_WAIT_SECS: u64 = 15;
+
+/// Connection alarm thresholds and grace period (F-fix-c, D10).
+pub const ALARM_WIFI_AFTER_SECS: u64 = 60;
+pub const ALARM_BROKER_AFTER_SECS: u64 = 120;
+pub const ALARM_BOOT_GRACE_SECS: u64 = 300;
+
+/// Recovery ladder (F-fix-d): continuous broker unreachable while Wi-Fi connected
+/// triggers a full Wi-Fi controller deinit/reinit cycle.
+pub const LADDER_WIFI_REINIT_SECS: u64 = 600;

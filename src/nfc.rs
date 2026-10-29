@@ -27,23 +27,14 @@ pub struct TagInfo {
     pub uid: [u8; 7],
     pub uid_len: u8,
     pub sak: u8,
+    pub atqa: u16,
+    pub uid_truncated: bool,
 }
 
 impl TagInfo {
     /// Format UID as hex string for display
     pub fn uid_hex(&self) -> UidHex<'_> {
         UidHex(self)
-    }
-
-    /// Identify tag type from SAK byte
-    pub fn tag_type(&self) -> &'static str {
-        match self.sak {
-            0x00 => "Mifare Ultralight",
-            0x04 | 0x08 => "Mifare Classic 1K",
-            0x18 => "Mifare Classic 4K",
-            0x20 => "ISO 14443-4 (DESFire/NTAG424)",
-            _ => "Unknown",
-        }
     }
 }
 
@@ -461,6 +452,7 @@ pub async fn poll_tag<I: pn532::Interface, T: CountDown<Time = fugit::MillisDura
             return None;
         }
 
+        let atqa = u16::from_be_bytes([res[2], res[3]]);
         let sak = res[4];
         let uid_len = res[5] as usize;
 
@@ -472,6 +464,8 @@ pub async fn poll_tag<I: pn532::Interface, T: CountDown<Time = fugit::MillisDura
                 uid,
                 uid_len: copy_len as u8,
                 sak,
+                atqa,
+                uid_truncated: uid_len > 7,
             });
         }
     }
