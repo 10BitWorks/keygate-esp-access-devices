@@ -94,7 +94,7 @@ regression signal, not noise:
   granularity) → TCP+CONNACK+subscribes ≈ 0.15 s → bugle on the next ≤500 ms
   piezo tick. (Pre-scan builds booted in ~3 s; scan + floor buy a
   deterministic strongest-BSSID pick and cost ~2.5 s — accepted.)
-- **`[pump hb]` every 30 s** (time-based, wall-clock gated). Heartbeats
+- **`[pump hb]` every 60 s** (time-based, wall-clock gated; reduced 30 s → 60 s in unified diagnostics D6). Heartbeats
   stopping while the broker logs `keepalive_timeout` = executor starvation
   or the pump is not being polled — that is a bug, not Wi-Fi.
 - **Stable session: zero drops.** Pinned to the strongest AP (~-51 dBm at
