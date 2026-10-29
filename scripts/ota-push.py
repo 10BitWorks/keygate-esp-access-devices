@@ -113,7 +113,7 @@ print(f"image: {len(data)} bytes, crc32 {crc:08x}")
 meta_t = f"access/{DEVICE}/ota/meta"
 data_t = f"access/{DEVICE}/ota/data"
 end_t = f"access/{DEVICE}/ota/end"
-log_t = f"access/{DEVICE}/log"
+log_t = "access/+/log"
 status_t = f"access/{DEVICE}/ota/status"
 
 state = {"logs": [], "statuses": [], "connected": False, "subbed": False}
@@ -133,15 +133,16 @@ def on_subscribe(c, userdata, mid, reason_codes, props=None):
 
 
 def on_message(c, userdata, msg):
-    line = msg.payload.decode("utf-8", "replace")
+    raw_line = msg.payload.decode("utf-8", "replace")
     if msg.topic == status_t:
-        state["statuses"].append(line)
-        print(f"[status] {line}")
+        state["statuses"].append(raw_line)
+        print(f"[status] {raw_line}")
         if EXPECT_ROLLBACK:
-            lower_line = line.lower()
+            lower_line = raw_line.lower()
             if any(k in lower_line for k in ROLLBACK_KEYWORDS):
-                print(f"[drill] {line}")
+                print(f"[drill] {raw_line}")
     else:
+        line = f"[{msg.topic}] {raw_line}"
         state["logs"].append(line)
         print(f"[node] {line}")
         if EXPECT_ROLLBACK:
