@@ -119,7 +119,7 @@ Configuration is injected at compile-time via `env!` and `option_env!`.
 | `MQTT_PASSWORD` | **Mandatory** | - | MQTT authentication password |
 | `MQTT_HOST` | Optional | `10.7.1.106` | MQTT broker hostname or IP |
 | `MQTT_PORT` | Optional | `1883` | MQTT broker port |
-| `DEVICE_ID` | Optional | `keygate1` | Device identifier for MQTT topic paths |
+| `DEVICE_ID` | Optional | `keygate1` | Device identifier for MQTT topic paths (planned rename to `keygate-frontdoor` in progress; historical keygate1↔keygate2 flip is why identity discipline matters) |
 | `RELAY_ACTIVE_LOW` | Optional | `true` | Toggle relay active-low polarity |
 
 ## Continuous Integration (CI)
@@ -234,6 +234,19 @@ the result dialog; see `docs/PN532-SPI-NOTES.md` for the underlying context.
 
 ```bash
 ./scripts/f3-drill.sh    # env: EMQX_BROKER, DOOR_DEVICE_ID, DRILL_WINDOW, DRILL_LOG
+```
+
+### Identity Discipline & OTA Push Guard
+
+Production device identity is `keygate-frontdoor` (currently undergoing a planned rename from `keygate1`; the historical keygate1↔keygate2 flip is why identity discipline matters).
+Any future test or bench build (C6 or otherwise) **must not** reuse a production `DEVICE_ID`.
+
+To enforce this, `scripts/ota-push.py` includes a pre-network push guard that rejects any push targeting a registered production ID (`keygate1`, `keygate-frontdoor`) unless `--prod` is explicitly supplied:
+
+```bash
+# Pushing to production target requires explicit authorization:
+scripts/ota-push.py <image.bin> keygate1 10.7.1.106 --prod
+scripts/ota-push.py <image.bin> keygate-frontdoor 10.7.1.106 --prod
 ```
 
 ### One-Time Xtensa Toolchain Bootstrap

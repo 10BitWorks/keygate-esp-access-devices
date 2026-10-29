@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """OTA push: stream a firmware image to a keygate node over MQTT.
 
-Usage: scripts/ota-push.py [image] [device] [broker] [--wait-secs N] [--expect-rollback --sha <hex>]
+Usage: scripts/ota-push.py [image] [device] [broker] [--prod] [--wait-secs N] [--expect-rollback --sha <hex>]
 
 Positional arguments (backward-compatible):
   image        path to firmware .bin (default: /tmp/keygate-app.bin)
@@ -9,6 +9,7 @@ Positional arguments (backward-compatible):
   broker       MQTT broker hostname or IP (default: 10.7.1.106)
 
 Options:
+  --prod                  explicitly authorize OTA push to production device IDs
   --wait-secs N           budget in seconds for post-end boot banner wait (default: 90)
   --expect-rollback       wait for rollback banner differing from --sha instead of first banner
   --sha HEX               git sha of pushed image (required with --expect-rollback)
@@ -52,6 +53,11 @@ parser.add_argument(
     help="MQTT broker hostname or IP (default: 10.7.1.106)",
 )
 parser.add_argument(
+    "--prod",
+    action="store_true",
+    help="explicitly authorize push to registered production device IDs",
+)
+parser.add_argument(
     "--pace-ms",
     type=int,
     default=20,
@@ -75,10 +81,19 @@ parser.add_argument(
     help="git sha of pushed image (required with --expect-rollback)",
 )
 
+PRODUCTION_IDS = ("keygate1", "keygate-frontdoor")
+
 args = parser.parse_args()
 
 if args.expect_rollback and not args.sha:
     parser.error("--expect-rollback requires --sha <hex>")
+
+# Production push guard: reject production targets unless --prod passed explicitly
+if args.device in PRODUCTION_IDS and not args.prod:
+    parser.error(
+        f"Push target '{args.device}' is a production device ID ({', '.join(PRODUCTION_IDS)}). "
+        f"Pass --prod explicitly to authorize pushing to production."
+    )
 
 import paho.mqtt.client as mqtt
 
