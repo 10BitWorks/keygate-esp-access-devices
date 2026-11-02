@@ -539,6 +539,15 @@ async fn nfc_runner<I: pn532::Interface>(
                                                     match ack_res {
                                                         Ok(ack) => {
                                                             // Ack received in time!
+                                                            // Apply verifier epoch timestamp to TIME_ANCHOR and re-read time (R12 / A15)
+                                                            let (time_now, time_uncertain) = {
+                                                                let mut anchor = TIME_ANCHOR.lock().await;
+                                                                if ack.time_s > 0 {
+                                                                    anchor.update(ack.time_s, uptime_ms() as u64);
+                                                                }
+                                                                (anchor.estimate_now(uptime_ms() as u64), anchor.is_time_uncertain())
+                                                            };
+
                                                             // Derive ack decision: if ack.entry is Some and not revoked/expired => grant, else deny
                                                             let (ack_dec, ack_reason) = if let Some(ref e) = ack.entry {
                                                                 if (e.flags & tap_decision::FLAG_REVOKED) != 0 {

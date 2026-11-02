@@ -802,5 +802,16 @@ mod tests {
         // Regression test: verifier sends an earlier time (e.g. clock drift or stale packet)
         anchor.update(1_699_999_990, 15_000);
         assert_eq!(anchor.estimate_now(15_000), 1_700_000_005, "Time anchor must never regress");
+
+        // First ack clears uncertainty; subsequent calls keep uncertainty cleared
+        assert!(!anchor.is_time_uncertain());
+    }
+
+    #[test]
+    fn test_time_anchor_zero_time_ignored() {
+        let anchor = TimeAnchor::new();
+        assert!(anchor.is_time_uncertain());
+        // If ack has time_s == 0, node ignores it; verify anchor remains uncertain if not updated
+        assert_eq!(anchor.estimate_now(5_000), 0);
     }
 }
