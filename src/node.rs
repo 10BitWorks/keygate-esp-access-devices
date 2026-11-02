@@ -104,6 +104,9 @@ pub async fn connectivity_supervisor() -> ! {
     blog!("[supervisor] connectivity supervisor started");
     loop {
         Timer::after(Duration::from_secs(5)).await;
+        if ota::transfer_active() {
+            continue;
+        }
         let last = LAST_ONLINE_MS.load(core::sync::atomic::Ordering::Relaxed);
         let now = uptime_ms();
         if now.saturating_sub(last) > ota_probation::OFFLINE_RESET_MS as u32 {
@@ -1160,7 +1163,9 @@ async fn mqtt_runner(
 
         // Connectivity watchdog: warm wedge lives INSIDE the inner loop;
         // outer-only checks cannot see it. Check outer loop as well.
-        if uptime_ms().saturating_sub(last_online_ms) > ota_probation::OFFLINE_RESET_MS as u32 {
+        if !ota::transfer_active()
+            && uptime_ms().saturating_sub(last_online_ms) > ota_probation::OFFLINE_RESET_MS as u32
+        {
             blog!("[net-watch] no network evidence 180s — resetting");
             esp_hal::system::software_reset();
         }
@@ -1407,9 +1412,9 @@ async fn mqtt_runner(
                 // Audible confirmation: online (plays only when truly online & subscribed!).
                 piezo::set_conn_state(piezo::conn::ONLINE);
 
-                // Publish v2 hello on every connect (Plan D2, D8).
+                // Publish v2 hello on every connect (Plan D2, D8) unless OTA is active.
                 #[cfg(any(target_arch = "riscv32", target_arch = "xtensa"))]
-                {
+                if !ota::transfer_active() {
                     let (roster_gen, key_versions, outbox_depth) = {
                         let mut store_guard = STORE.lock().await;
                         if let Some(store) = store_guard.as_mut() {
@@ -1458,8 +1463,8 @@ async fn mqtt_runner(
                 loop {
                     pump_iters += 1;
                     let now_ms = uptime_ms();
-                    // Heartbeat 30 -> 60 s (still ringed at Ring tier)
-                    if now_ms.saturating_sub(last_hb_ms) >= 60_000 {
+                    // Heartbeat 30 -> 60 s (still ringed at Ring tier; skipped while OTA transfer is active)
+                    if !ota::transfer_active() && now_ms.saturating_sub(last_hb_ms) >= 60_000 {
                         // Liveness heartbeat on the broker log too: a
                         // missing live heartbeat localizes starvation
                         // without a USB capture (60 s cadence).
@@ -1675,9 +1680,9 @@ async fn mqtt_runner(
                         break;
                     }
 
-                    // 4d. Outbox flush (A19 / Plan D4): <= 1 unacked WAL record republished per pass (100 ms cadence)
+                    // 4d. Outbox flush (A19 / Plan D4): <= 1 unacked WAL record republished per pass (100 ms cadence; paused during OTA)
                     #[cfg(any(target_arch = "riscv32", target_arch = "xtensa"))]
-                    if now_ms.saturating_sub(last_outbox_flush_ms) >= 100 {
+                    if !ota::transfer_active() && now_ms.saturating_sub(last_outbox_flush_ms) >= 100 {
                         last_outbox_flush_ms = now_ms;
                         let mut flush_payload: Option<heapless::String<256>> = None;
                         {

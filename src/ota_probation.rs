@@ -65,6 +65,32 @@ pub const MAGIC_KGOT: u32 = 0x544F_474B; // "KGOT" in Little-Endian
 pub const STATUS_PENDING: u32 = 0xFFFF_FFFF;
 pub const STATUS_CONFIRMED: u32 = 0x0000_0000;
 
+/// Action to take on incoming data chunk offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OffsetAction {
+    /// Data chunk offset matches the currently written offset: write chunk.
+    Accept,
+    /// Data chunk offset is before written: QoS1 re-delivery, silently ignore.
+    Duplicate,
+    /// Data chunk offset is beyond written: gap detected, hold position (do NOT abort).
+    Hold,
+    /// Data arrived while still erasing: ignore chunk until erase finishes.
+    IgnoreErasing,
+}
+
+/// Pure helper for classifying incoming data chunk offset against current receiver state.
+pub fn classify_offset(off: usize, written: usize, erasing: bool) -> OffsetAction {
+    if erasing {
+        OffsetAction::IgnoreErasing
+    } else if off == written {
+        OffsetAction::Accept
+    } else if off < written {
+        OffsetAction::Duplicate
+    } else {
+        OffsetAction::Hold
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum MarkerState {
     Pending { attempts: u32 },
@@ -713,5 +739,33 @@ mod tests {
         for i in 4..24 {
             assert_eq!(0xFF & entry[i], entry[i]);
         }
+    }
+
+    #[test]
+    fn test_classify_offset_erasing_is_ignored() {
+        assert_eq!(classify_offset(0, 0, true), OffsetAction::IgnoreErasing);
+        assert_eq!(classify_offset(512, 0, true), OffsetAction::IgnoreErasing);
+        assert_eq!(classify_offset(0, 1024, true), OffsetAction::IgnoreErasing);
+    }
+
+    #[test]
+    fn test_classify_offset_accept() {
+        assert_eq!(classify_offset(0, 0, false), OffsetAction::Accept);
+        assert_eq!(classify_offset(512, 512, false), OffsetAction::Accept);
+        assert_eq!(classify_offset(1024, 1024, false), OffsetAction::Accept);
+    }
+
+    #[test]
+    fn test_classify_offset_duplicate() {
+        assert_eq!(classify_offset(0, 512, false), OffsetAction::Duplicate);
+        assert_eq!(classify_offset(512, 1024, false), OffsetAction::Duplicate);
+        assert_eq!(classify_offset(1024, 2048, false), OffsetAction::Duplicate);
+    }
+
+    #[test]
+    fn test_classify_offset_hold_on_gap() {
+        assert_eq!(classify_offset(512, 0, false), OffsetAction::Hold);
+        assert_eq!(classify_offset(1024, 512, false), OffsetAction::Hold);
+        assert_eq!(classify_offset(2048, 512, false), OffsetAction::Hold);
     }
 }

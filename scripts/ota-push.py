@@ -116,7 +116,7 @@ end_t = f"access/{DEVICE}/ota/end"
 log_t = "access/+/log"
 status_t = f"access/{DEVICE}/ota/status"
 
-state = {"logs": [], "statuses": [], "connected": False, "subbed": False}
+state = {"logs": [], "statuses": [], "connected": False, "subbed": False, "awaiting_offset": None}
 
 FW_GIT_RE = re.compile(r"fw git:([0-9a-fA-F]+)")
 
@@ -137,6 +137,10 @@ def on_message(c, userdata, msg):
     if msg.topic == status_t:
         state["statuses"].append(raw_line)
         print(f"[status] {raw_line}")
+        if raw_line.startswith("awaiting "):
+            parts = raw_line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                state["awaiting_offset"] = int(parts[1])
         if EXPECT_ROLLBACK:
             lower_line = raw_line.lower()
             if any(k in lower_line for k in ROLLBACK_KEYWORDS):
@@ -215,13 +219,26 @@ def attempt(pace_ms):
     print(f"device ready — streaming data chunks (pace {pace_ms} ms)...")
     CHUNK = 512
     t0 = time.time()
-    for off in range(0, len(data), CHUNK):
+    state["awaiting_offset"] = None
+    off = 0
+    while off < len(data):
+        # Check if device requested a rewind to an earlier offset
+        req = state["awaiting_offset"]
+        if req is not None:
+            state["awaiting_offset"] = None
+            if req < off:
+                print(f"[rewind] rewinding send offset from {off} to {req}")
+                off = req
+            elif req > off:
+                print(f"[rewind] device awaiting future offset {req} (current {off})")
+
         # wire format: [u32 LE offset][bytes] — idempotent under QoS1 dupes
         pkt = off.to_bytes(4, "little") + data[off:off + CHUNK]
         cli.publish(data_t, pkt, qos=1).wait_for_publish()
         time.sleep(pace_ms / 1000.0)  # pace: the device erases/writes flash per chunk
         if (off // CHUNK) % 40 == 0:
             print(f"data: {off}/{len(data)} bytes")
+        off += CHUNK
     print(f"data: done in {time.time() - t0:.1f}s")
 
     print(f"end -> {end_t}")
