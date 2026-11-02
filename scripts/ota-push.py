@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """OTA push: stream a firmware image to a keygate node over MQTT.
 
-Usage: scripts/ota-push.py [image] [device] [broker] [--prod] [--wait-secs N] [--expect-rollback --sha <hex>]
+Usage: scripts/ota-push.py [image] [device] [broker] [--prod] [--wait-secs N] [--expect-rollback --sha <hex>] [--user USER] [--pass PASS]
 
 Positional arguments (backward-compatible):
   image        path to firmware .bin (default: /tmp/keygate-app.bin)
@@ -10,6 +10,8 @@ Positional arguments (backward-compatible):
 
 Options:
   --prod                  explicitly authorize OTA push to production device IDs
+  --user USER             MQTT username (falls back to MQTT_USERNAME env var)
+  --pass PASS             MQTT password (falls back to MQTT_PASSWORD env var)
   --wait-secs N           budget in seconds for post-end boot banner wait (default: 90)
   --expect-rollback       wait for rollback banner differing from --sha instead of first banner
   --sha HEX               git sha of pushed image (required with --expect-rollback)
@@ -25,6 +27,7 @@ git sha) to access/<id>/log — this script prints those lines as proof.
 """
 import argparse
 import json
+import os
 import re
 import ssl
 import sys
@@ -56,6 +59,19 @@ parser.add_argument(
     "--prod",
     action="store_true",
     help="explicitly authorize push to registered production device IDs",
+)
+parser.add_argument(
+    "--user",
+    type=str,
+    default=None,
+    help="MQTT username (falls back to MQTT_USERNAME env var)",
+)
+parser.add_argument(
+    "--pass",
+    dest="password",
+    type=str,
+    default=None,
+    help="MQTT password (falls back to MQTT_PASSWORD env var)",
 )
 parser.add_argument(
     "--pace-ms",
@@ -103,6 +119,9 @@ BROKER = args.broker
 WAIT_SECS = args.wait_secs
 EXPECT_ROLLBACK = args.expect_rollback
 TARGET_SHA = args.sha.lower().strip() if args.sha else None
+
+MQTT_USER = args.user if args.user is not None else os.environ.get("MQTT_USERNAME")
+MQTT_PASS = args.password if args.password is not None else os.environ.get("MQTT_PASSWORD")
 
 data = open(IMAGE, "rb").read()
 while len(data) % 4:
@@ -156,6 +175,8 @@ def on_message(c, userdata, msg):
 
 
 cli = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="ota-push")
+if MQTT_USER or MQTT_PASS:
+    cli.username_pw_set(MQTT_USER, MQTT_PASS)
 cli.on_connect = on_connect
 cli.on_subscribe = on_subscribe
 cli.on_message = on_message
