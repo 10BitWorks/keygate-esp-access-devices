@@ -499,6 +499,38 @@ impl<F: RawFlash> KeygateStore<F> {
         self.outbox_count
     }
 
+    /// Return current acknowledged tap_seq watermark.
+    pub fn outbox_acked_up_to(&self) -> u64 {
+        self.outbox_acked_up_to
+    }
+
+    /// Count how many records currently present in the outbox have tap_seq <= outbox_acked_up_to.
+    pub fn acked_record_count(&mut self) -> Result<usize, F::Error> {
+        let mut count = 0;
+        for i in 0..self.outbox_count {
+            if let Some(rec) = self.get_record(i)? {
+                if rec.tap_seq <= self.outbox_acked_up_to {
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    /// Find the first unacknowledged record in the outbox (tap_seq > outbox_acked_up_to),
+    /// searching up to `limit` records starting from logical index 0.
+    pub fn first_unacked_record(&mut self, limit: usize) -> Result<Option<OutboxRecord>, F::Error> {
+        let scan_limit = limit.min(self.outbox_count);
+        for i in 0..scan_limit {
+            if let Some(rec) = self.get_record(i)? {
+                if rec.tap_seq > self.outbox_acked_up_to {
+                    return Ok(Some(rec));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Return whether outbox circular overwrite caused a seq gap flag.
     pub fn take_seq_gap_flag(&mut self) -> bool {
         let flag = self.seq_gap_flag;
@@ -1239,6 +1271,86 @@ mod tests {
         let r = store.get_record(0).unwrap().expect("remaining record");
         assert_eq!(r.tap_seq, 3);
         assert_eq!(&r.payload[..r.payload_len], b"rec 3");
+    }
+
+    #[test]
+    fn test_first_unacked_record_selection() {
+        let flash = MockFlash::new(KEYGATE_SIZE as usize);
+        let mut store = KeygateStore::init(flash).expect("init");
+
+        store.append_record(1, b"tap 1").unwrap();
+        store.append_record(1, b"tap 2").unwrap();
+        store.append_record(1, b"tap 3").unwrap();
+        store.append_record(1, b"tap 4").unwrap();
+
+        // No acks yet: record 1 is returned
+        let rec = store.first_unacked_record(8).unwrap().expect("first record");
+        assert_eq!(rec.tap_seq, 1);
+
+        // Ack up to 1: record 2 is returned
+        store.ack_up_to(1);
+        let rec = store.first_unacked_record(8).unwrap().expect("second record");
+        assert_eq!(rec.tap_seq, 2);
+
+        // Ack up to 3: record 4 is returned
+        store.ack_up_to(3);
+        let rec = store.first_unacked_record(8).unwrap().expect("fourth record");
+        assert_eq!(rec.tap_seq, 4);
+
+        // Ack up to 4: all acked, returns None
+        store.ack_up_to(4);
+        assert!(store.first_unacked_record(8).unwrap().is_none());
+
+        // Bounded scan limit test on fresh store:
+        let flash2 = MockFlash::new(KEYGATE_SIZE as usize);
+        let mut store2 = KeygateStore::init(flash2).expect("init2");
+        store2.append_record(1, b"tap 1").unwrap();
+        store2.append_record(1, b"tap 2").unwrap();
+        store2.append_record(1, b"tap 3").unwrap();
+        store2.append_record(1, b"tap 4").unwrap();
+
+        // Ack up to 2: records 1 and 2 are acked.
+        store2.ack_up_to(2);
+        // If scan limit is 2, it checks indices 0 and 1 (records 1 and 2, both acked), so returns None
+        assert!(store2.first_unacked_record(2).unwrap().is_none());
+        // If scan limit is 4, it inspects up to index 3 and finds record 3 (tap_seq 3 > 2)
+        assert_eq!(store2.first_unacked_record(4).unwrap().unwrap().tap_seq, 3);
+    }
+
+    #[test]
+    fn test_acked_record_count_and_compaction_threshold() {
+        let flash = MockFlash::new(KEYGATE_SIZE as usize);
+        let mut store = KeygateStore::init(flash).expect("init");
+
+        // Add 35 records
+        for i in 1..=35 {
+            let mut payload = [0u8; 10];
+            payload[0] = i as u8;
+            store.append_record(1, &payload).unwrap();
+        }
+        assert_eq!(store.outbox_count(), 35);
+        assert_eq!(store.acked_record_count().unwrap(), 0);
+
+        // Ack 30 records: count is 30 (< 32 threshold)
+        store.ack_up_to(30);
+        assert_eq!(store.acked_record_count().unwrap(), 30);
+
+        // Ack 33 records: count is 33 (>= 32 threshold)
+        store.ack_up_to(33);
+        let acked = store.acked_record_count().unwrap();
+        assert_eq!(acked, 33);
+        assert!(acked >= 32);
+
+        // Run compact: evicts the 33 acked records, leaving 2 unacked (seq 34 and 35)
+        let compacted = store.compact(false).unwrap();
+        assert!(compacted);
+        assert_eq!(store.outbox_count(), 2);
+        assert_eq!(store.acked_record_count().unwrap(), 0);
+
+        let r0 = store.get_record(0).unwrap().expect("record 0");
+        assert_eq!(r0.tap_seq, 34);
+        let r1 = store.get_record(1).unwrap().expect("record 1");
+        assert_eq!(r1.tap_seq, 35);
     }
 
     #[test]

@@ -1688,7 +1688,7 @@ async fn mqtt_runner(
                         {
                             let mut store_guard = STORE.lock().await;
                             if let Some(store) = store_guard.as_mut() {
-                                if let Ok(Some(rec)) = store.get_record(0) {
+                                if let Ok(Some(rec)) = store.first_unacked_record(8) {
                                     if rec.tap_seq > 0 && rec.payload_len >= 18 {
                                         let mut uid = [0u8; 7];
                                         uid.copy_from_slice(&rec.payload[0..7]);
@@ -1752,6 +1752,28 @@ async fn mqtt_runner(
                             }
                             if pub_err {
                                 break;
+                            }
+                        }
+
+                        // 4e. Wear-bounded compaction check: compact unacked records if acked count >= threshold
+                        {
+                            let mut store_guard = STORE.lock().await;
+                            if let Some(store) = store_guard.as_mut() {
+                                if let Ok(acked_cnt) = store.acked_record_count() {
+                                    if acked_cnt >= 32 {
+                                        match store.compact(ota::transfer_active()) {
+                                            Ok(true) => {
+                                                blog!("[wal] compacted outbox (evicted {} acked records, remaining: {})", acked_cnt, store.outbox_count());
+                                            }
+                                            Ok(false) => {
+                                                // Suppressed by OTA interlock
+                                            }
+                                            Err(e) => {
+                                                blog!("[wal] outbox compaction error: {:?}", e);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
