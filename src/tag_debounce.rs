@@ -68,15 +68,18 @@ pub struct TagObservation<'a> {
 }
 
 impl<'a> TagObservation<'a> {
-    /// Helper to construct from `nfc::TagInfo`.
-    #[cfg(any(target_arch = "riscv32", target_arch = "xtensa"))]
-    pub fn from_tag_info(tag: &'a crate::nfc::TagInfo) -> Self {
-        let len = (tag.uid_len as usize).min(tag.uid.len());
+    /// Helper to construct from raw tag info fields.
+    pub fn from_tag_info(
+        uid: &'a [u8],
+        sak: u8,
+        atqa: u16,
+        uid_truncated: bool,
+    ) -> Self {
         Self {
-            uid: &tag.uid[..len],
-            sak: tag.sak,
-            atqa: tag.atqa,
-            uid_truncated: tag.uid_truncated,
+            uid,
+            sak,
+            atqa,
+            uid_truncated,
         }
     }
 }

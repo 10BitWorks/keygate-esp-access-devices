@@ -289,7 +289,15 @@ async fn nfc_runner<I: pn532::Interface>(
                 }
                 opt
             };
-            let obs = tag_opt.as_ref().map(tag_debounce::TagObservation::from_tag_info);
+            let obs = tag_opt.as_ref().map(|tag| {
+                let len = (tag.uid_len as usize).min(tag.uid.len());
+                tag_debounce::TagObservation::from_tag_info(
+                    &tag.uid[..len],
+                    tag.sak,
+                    tag.atqa,
+                    tag.uid_truncated,
+                )
+            });
 
             // Update debounce state machine FIRST, so presence tracking
             // filters out PN532 RF polling flicker while a tag rests on the reader.
