@@ -32,6 +32,7 @@ pub mod keygate_store;
 pub mod tap_decision;
 pub mod exchange;
 pub mod tag_classify;
+pub mod tag_debounce;
 pub mod mqtt_error;
 
 #[cfg(test)]

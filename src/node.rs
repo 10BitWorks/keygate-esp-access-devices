@@ -365,311 +365,375 @@ async fn nfc_runner<I: pn532::Interface>(
                                 let _ = PROV_DONE_OUTBOUND.try_send((j_id, false, 0, reason));
                                 let _ = PZ.try_send(BeepEvent::Denied);
                             }
-                            // Standard authentication path: read NDEF message with presence-bounded retry (D4).
+                            // Standard authentication path: read NDEF message with misread debounce retry.
                             // Loop: bounded ops (500 ms in_data_exchange / 100 ms IRQ path), <=15 ms backoff
-                            // yield between attempts, terminates on presence-fail or success.
-                            // No cap, no error beep, no second tap event/jingle.
-                            let mut read_res = Err(ntag424::NdefError::Transport);
-                            loop {
-                                {
-                                    let pn_ref: &mut _ = &mut *pn;
-                                    let mut exchange = async move |apdu: &[u8], out: &mut [u8]| -> Result<usize, ntag424::NdefError> {
-                                        let resp = nfc::in_data_exchange(pn_ref, 1, apdu)
-                                            .await
-                                            .map_err(|_| ntag424::NdefError::Transport)?;
-                                        if out.len() < resp.len() {
-                                            return Err(ntag424::NdefError::BufferTooSmall);
+                            // yield between attempts.
+                            // Debounce ONLY the misread-class deny: when local decision is Deny with reason
+                            // unknown_tag AND the tag is still in the field, re-attempt read+decode up to 2
+                            // more times within ~500ms of first detection BEFORE committing deny (jingle, WAL, report).
+                            let t0_instant = Instant::now();
+                            let mut misread_deb = tag_debounce::MisreadDebounce::new(t0_instant);
+
+                            let mut resolved_sun = None;
+                            let mut resolved_local_decision = None;
+                            let mut resolved_is_uncommissioned = true;
+                            let mut resolved_is_authoritative = false;
+                            let mut resolved_tap_seq: u64 = 0;
+                            let mut committed = false;
+
+                            while !committed {
+                                let mut read_res = Err(ntag424::NdefError::Transport);
+                                loop {
+                                    {
+                                        let pn_ref: &mut _ = &mut *pn;
+                                        let mut exchange = async move |apdu: &[u8], out: &mut [u8]| -> Result<usize, ntag424::NdefError> {
+                                            let resp = nfc::in_data_exchange(pn_ref, 1, apdu)
+                                                .await
+                                                .map_err(|_| ntag424::NdefError::Transport)?;
+                                            if out.len() < resp.len() {
+                                                return Err(ntag424::NdefError::BufferTooSmall);
+                                            }
+                                            out[..resp.len()].copy_from_slice(resp);
+                                            Ok(resp.len())
+                                        };
+                                        read_res = ntag424::read_ndef_message(&mut exchange, &mut ndef_buf).await;
+                                    }
+
+                                    if read_res.is_ok() {
+                                        break;
+                                    }
+
+                                    // Read failed: check if target is still physically present in the RF field.
+                                    if !nfc::is_target_present(pn, 1).await {
+                                        break;
+                                    }
+
+                                    // Yield with <= 15 ms backoff before retry attempt
+                                    Timer::after(Duration::from_millis(15)).await;
+                                }
+
+                                match read_res {
+                                    Ok(n) => {
+                                        blog!(
+                                            "[latency] ndef read done +{} ms",
+                                            uptime_ms().saturating_sub(
+                                                TAP_T0_MS.load(core::sync::atomic::Ordering::Relaxed)
+                                            )
+                                        );
+                                        match ntag424::extract_ndef_uri(&ndef_buf[..n]) {
+                                            Ok(uri) => match ntag424::parse_sun_url(uri) {
+                                                Ok(sun) => {
+                                                    // 1. Compute local access decision (D2, D3, D4, R12)
+                                                    let (time_now, time_uncertain) = {
+                                                        let anchor = TIME_ANCHOR.lock().await;
+                                                        (anchor.estimate_now(uptime_ms() as u64), anchor.is_time_uncertain())
+                                                    };
+
+                                                    let mut local_decision = tap_decision::TapDecision {
+                                                        decision: Decision::Deny,
+                                                        reason: tap_decision::reasons::UNCOMMISSIONED,
+                                                        advance_counter: false,
+                                                        key_version: None,
+                                                    };
+
+                                                    let mut is_uncommissioned = true;
+                                                    let mut is_authoritative = false;
+
+                                                    #[cfg(any(target_arch = "riscv32", target_arch = "xtensa"))]
+                                                    {
+                                                        let mut store_guard = STORE.lock().await;
+                                                        if let Some(store) = store_guard.as_mut() {
+                                                            is_uncommissioned = store.is_uncommissioned();
+                                                            is_authoritative = store.header().authoritative != 0;
+                                                            let masters = store.header().masters;
+                                                            let roster_entry = store.find_roster_entry(&sun.uid).ok().flatten();
+
+                                                            local_decision = tap_decision::evaluate_tap(
+                                                                &sun.uid,
+                                                                sun.counter,
+                                                                &sun.cmac,
+                                                                roster_entry.as_ref(),
+                                                                None,
+                                                                &masters,
+                                                                time_now,
+                                                                time_uncertain,
+                                                            );
+                                                        }
+                                                    }
+
+                                                    let is_unknown_tag = local_decision.decision == Decision::Deny
+                                                        && local_decision.reason == tap_decision::reasons::UNKNOWN_TAG;
+
+                                                    let action = misread_deb.evaluate(Instant::now(), is_unknown_tag, &sun.uid);
+
+                                                    match action {
+                                                        tag_debounce::MisreadAction::Retry => {
+                                                            // Check if tag is still in field before retrying
+                                                            if nfc::is_target_present(pn, 1).await {
+                                                                // Yield briefly with bounded wait before next read
+                                                                Timer::after(Duration::from_millis(15)).await;
+                                                                continue;
+                                                            } else {
+                                                                // Tag left field during debounce: exhaust and commit current deny
+                                                                blog!("[tap] misread debounce exhausted — committing unknown_tag deny");
+                                                            }
+                                                        }
+                                                        tag_debounce::MisreadAction::Commit => {
+                                                            if misread_deb.attempts() > 1 {
+                                                                if !is_unknown_tag {
+                                                                    blog!(
+                                                                        "[tap] misread debounce: attempt {} recovered (uid stable)",
+                                                                        misread_deb.attempts()
+                                                                    );
+                                                                } else {
+                                                                    blog!("[tap] misread debounce exhausted — committing unknown_tag deny");
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+
+                                                    // Commit point reached: append WAL record BEFORE any publish or actuation
+                                                    let mut tap_seq: u64 = 0;
+                                                    #[cfg(any(target_arch = "riscv32", target_arch = "xtensa"))]
+                                                    {
+                                                        let mut store_guard = STORE.lock().await;
+                                                        if let Some(store) = store_guard.as_mut() {
+                                                            let mut wal_payload = [0u8; 30];
+                                                            tap_decision::encode_tap_payload(
+                                                                &sun.uid,
+                                                                sun.counter,
+                                                                local_decision.decision,
+                                                                local_decision.reason,
+                                                                local_decision.key_version.unwrap_or(0) as u8,
+                                                                time_uncertain,
+                                                                time_now,
+                                                                &mut wal_payload,
+                                                            );
+                                                            match store.append_record(tap_decision::REC_TYPE_TAP, &wal_payload) {
+                                                                Ok(seq) => {
+                                                                    tap_seq = seq;
+                                                                    blog!("[wal] append tap_seq:{}", seq);
+                                                                }
+                                                                Err(_) => {
+                                                                    blog!("[wal] append error");
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+
+                                                    resolved_sun = Some(sun);
+                                                    resolved_local_decision = Some(local_decision);
+                                                    resolved_is_uncommissioned = is_uncommissioned;
+                                                    resolved_is_authoritative = is_authoritative;
+                                                    resolved_tap_seq = tap_seq;
+                                                    committed = true;
+                                                }
+                                                Err(e) => {
+                                                    blog!("SUN parse error: {:?}", e);
+                                                    committed = true;
+                                                }
+                                            },
+                                            Err(e) => {
+                                                blog!("NDEF URI error: {:?}", e);
+                                                committed = true;
+                                            }
                                         }
-                                        out[..resp.len()].copy_from_slice(resp);
-                                        Ok(resp.len())
-                                    };
-                                    read_res = ntag424::read_ndef_message(&mut exchange, &mut ndef_buf).await;
+                                    }
+                                    Err(e) => {
+                                        // Blank / unwritten tag — perfectly normal.
+                                        blog!("NDEF read: unwritten/blank tag ({:?})", e);
+                                        committed = true;
+                                    }
                                 }
-
-                                if read_res.is_ok() {
-                                    break;
-                                }
-
-                                // Read failed: check if target is still physically present in the RF field.
-                                if !nfc::is_target_present(pn, 1).await {
-                                    break;
-                                }
-
-                                // Yield with <= 15 ms backoff before retry attempt
-                                Timer::after(Duration::from_millis(15)).await;
                             }
 
-                            match read_res {
-                                Ok(n) => {
-                                    blog!(
-                                        "[latency] ndef read done +{} ms",
-                                        uptime_ms().saturating_sub(
-                                            TAP_T0_MS.load(core::sync::atomic::Ordering::Relaxed)
-                                        )
-                                    );
-                                    match ntag424::extract_ndef_uri(&ndef_buf[..n]) {
-                                        Ok(uri) => match ntag424::parse_sun_url(uri) {
-                                            Ok(sun) => {
-                                                // 1. Compute local access decision (D2, D3, D4, R12)
-                                                let (time_now, time_uncertain) = {
-                                                    let anchor = TIME_ANCHOR.lock().await;
-                                                    (anchor.estimate_now(uptime_ms() as u64), anchor.is_time_uncertain())
-                                                };
+                            if let (Some(sun), Some(local_decision)) = (resolved_sun, resolved_local_decision) {
+                                let is_uncommissioned = resolved_is_uncommissioned;
+                                let is_authoritative = resolved_is_authoritative;
+                                let tap_seq = resolved_tap_seq;
 
-                                                let mut local_decision = tap_decision::TapDecision {
-                                                    decision: Decision::Deny,
-                                                    reason: tap_decision::reasons::UNCOMMISSIONED,
-                                                    advance_counter: false,
-                                                    key_version: None,
-                                                };
+                                // 3. Ring-log tap local decision at default Ring tier
+                                blog!("tap local={}/{}", local_decision.decision.as_str(), local_decision.reason);
 
-                                                let mut tap_seq: u64 = 0;
-                                                let mut is_uncommissioned = true;
-                                                let mut is_authoritative = false;
+                                // 4. D4 Consult-First Tap Flow
+                                // If uncommissioned => skip v2 consult, legacy passthrough unchanged (D3).
+                                if is_uncommissioned {
+                                    blog!("uncommissioned reader: falling back to legacy auth");
+                                    let mut payload = heapless::String::<256>::new();
+                                    if auth_msg::build_auth_json(config::DEVICE_ID, &sun, &mut payload).is_ok() {
+                                        let _ = AUTH_OUTBOUND.try_send(payload);
+                                        let _ = PZ.try_send(BeepEvent::AuthSent);
+                                    }
+                                } else {
+                                    // Prepare tap_id: <device_id>:<seq-decimal>
+                                    let mut tap_id_str = heapless::String::<32>::new();
+                                    let _ = write!(&mut tap_id_str, "{}:{}", config::DEVICE_ID, tap_seq);
 
-                                                #[cfg(any(target_arch = "riscv32", target_arch = "xtensa"))]
-                                                {
-                                                    let mut store_guard = STORE.lock().await;
-                                                    if let Some(store) = store_guard.as_mut() {
-                                                        is_uncommissioned = store.is_uncommissioned();
-                                                        is_authoritative = store.header().authoritative != 0;
-                                                        let masters = store.header().masters;
-                                                        let roster_entry = store.find_roster_entry(&sun.uid).ok().flatten();
+                                    // Drain any stale ack in channel
+                                    while CONSULT_ACK_CHANNEL.try_receive().is_ok() {}
 
-                                                        local_decision = tap_decision::evaluate_tap(
-                                                            &sun.uid,
-                                                            sun.counter,
-                                                            &sun.cmac,
-                                                            roster_entry.as_ref(),
-                                                            None,
-                                                            &masters,
-                                                            time_now,
-                                                            time_uncertain,
-                                                        );
+                                    // Register pending consult slot
+                                    {
+                                        let mut pc_guard = PENDING_CONSULT.lock().await;
+                                        *pc_guard = Some(PendingConsult {
+                                            tap_id: tap_id_str.clone(),
+                                            local_decision,
+                                            uid: sun.uid,
+                                            counter: sun.counter,
+                                            cmac: sun.cmac,
+                                            t0_ms: uptime_ms(),
+                                        });
+                                    }
 
-                                                        // 2. Append write-ahead outbox record BEFORE any publish or actuation (D5)
-                                                        let mut wal_payload = [0u8; 30];
-                                                        tap_decision::encode_tap_payload(
-                                                            &sun.uid,
-                                                            sun.counter,
-                                                            local_decision.decision,
-                                                            local_decision.reason,
-                                                            local_decision.key_version.unwrap_or(0) as u8,
-                                                            time_uncertain,
-                                                            time_now,
-                                                            &mut wal_payload,
-                                                        );
-                                                        match store.append_record(tap_decision::REC_TYPE_TAP, &wal_payload) {
-                                                            Ok(seq) => {
-                                                                tap_seq = seq;
-                                                                blog!("[wal] append tap_seq:{}", seq);
-                                                            }
-                                                            Err(_) => {
-                                                                blog!("[wal] append error");
-                                                            }
-                                                        }
-                                                    }
+                                    // Publish v2 consult to keygate/v2/{id}/tap QoS1
+                                    let mut v2_consult_buf = heapless::String::<256>::new();
+                                    if exchange::build_tap_payload(
+                                        tap_id_str.as_str(),
+                                        &sun.uid,
+                                        sun.counter,
+                                        &sun.cmac,
+                                        None, // consult: decision = null
+                                        None,
+                                        local_decision.key_version,
+                                        &mut v2_consult_buf,
+                                    ).is_ok() {
+                                        let _ = V2_TAP_OUTBOUND.try_send(v2_consult_buf);
+                                    }
+
+                                    // Also publish legacy auth in shadow mode for verifier shadow actuation
+                                    if !is_authoritative {
+                                        let mut legacy_payload = heapless::String::<256>::new();
+                                        if auth_msg::build_auth_json(config::DEVICE_ID, &sun, &mut legacy_payload).is_ok() {
+                                            let _ = AUTH_OUTBOUND.try_send(legacy_payload);
+                                            let _ = PZ.try_send(BeepEvent::AuthSent);
+                                        }
+                                    }
+
+                                    // Wait bounded <= 500 ms for correlated ack
+                                    let ack_res = embassy_time::with_timeout(
+                                        Duration::from_millis(500),
+                                        CONSULT_ACK_CHANNEL.receive(),
+                                    ).await;
+
+                                    // Clear pending consult slot
+                                    {
+                                        let mut pc_guard = PENDING_CONSULT.lock().await;
+                                        *pc_guard = None;
+                                    }
+
+                                    match ack_res {
+                                        Ok(ack) => {
+                                            // Ack received in time!
+                                            // Apply verifier epoch timestamp to TIME_ANCHOR and re-read time (R12 / A15)
+                                            let (time_now, time_uncertain) = {
+                                                let mut anchor = TIME_ANCHOR.lock().await;
+                                                if ack.time_s > 0 {
+                                                    anchor.update(ack.time_s, uptime_ms() as u64);
                                                 }
+                                                (anchor.estimate_now(uptime_ms() as u64), anchor.is_time_uncertain())
+                                            };
 
-                                                // 3. Ring-log tap local decision at default Ring tier
-                                                blog!("tap local={}/{}", local_decision.decision.as_str(), local_decision.reason);
-
-                                                // 4. D4 Consult-First Tap Flow
-                                                // If uncommissioned => skip v2 consult, legacy passthrough unchanged (D3).
-                                                if is_uncommissioned {
-                                                    blog!("uncommissioned reader: falling back to legacy auth");
-                                                    let mut payload = heapless::String::<256>::new();
-                                                    if auth_msg::build_auth_json(config::DEVICE_ID, &sun, &mut payload).is_ok() {
-                                                        let _ = AUTH_OUTBOUND.try_send(payload);
-                                                        let _ = PZ.try_send(BeepEvent::AuthSent);
-                                                    }
+                                            // Derive ack decision: if ack.entry is Some and not revoked/expired => grant, else deny
+                                            let (ack_dec, ack_reason) = if let Some(ref e) = ack.entry {
+                                                if (e.flags & tap_decision::FLAG_REVOKED) != 0 {
+                                                    (Decision::Deny, tap_decision::reasons::INACTIVE)
+                                                } else if (e.flags & tap_decision::FLAG_OVERRIDDEN_BAN) != 0 {
+                                                    (Decision::Deny, tap_decision::reasons::OVERRIDDEN)
                                                 } else {
-                                                    // Prepare tap_id: <device_id>:<seq-decimal>
-                                                    let mut tap_id_str = heapless::String::<32>::new();
-                                                    let _ = write!(&mut tap_id_str, "{}:{}", config::DEVICE_ID, tap_seq);
-
-                                                    // Drain any stale ack in channel
-                                                    while CONSULT_ACK_CHANNEL.try_receive().is_ok() {}
-
-                                                    // Register pending consult slot
-                                                    {
-                                                        let mut pc_guard = PENDING_CONSULT.lock().await;
-                                                        *pc_guard = Some(PendingConsult {
-                                                            tap_id: tap_id_str.clone(),
-                                                            local_decision,
-                                                            uid: sun.uid,
-                                                            counter: sun.counter,
-                                                            cmac: sun.cmac,
-                                                            t0_ms: uptime_ms(),
-                                                        });
-                                                    }
-
-                                                    // Publish v2 consult to keygate/v2/{id}/tap QoS1
-                                                    let mut v2_consult_buf = heapless::String::<256>::new();
-                                                    if exchange::build_tap_payload(
-                                                        tap_id_str.as_str(),
-                                                        &sun.uid,
-                                                        sun.counter,
-                                                        &sun.cmac,
-                                                        None, // consult: decision = null
-                                                        None,
-                                                        local_decision.key_version,
-                                                        &mut v2_consult_buf,
-                                                    ).is_ok() {
-                                                        let _ = V2_TAP_OUTBOUND.try_send(v2_consult_buf);
-                                                    }
-
-                                                    // Also publish legacy auth in shadow mode for verifier shadow actuation
-                                                    if !is_authoritative {
-                                                        let mut legacy_payload = heapless::String::<256>::new();
-                                                        if auth_msg::build_auth_json(config::DEVICE_ID, &sun, &mut legacy_payload).is_ok() {
-                                                            let _ = AUTH_OUTBOUND.try_send(legacy_payload);
-                                                            let _ = PZ.try_send(BeepEvent::AuthSent);
-                                                        }
-                                                    }
-
-                                                    // Wait bounded <= 500 ms for correlated ack
-                                                    let ack_res = embassy_time::with_timeout(
-                                                        Duration::from_millis(500),
-                                                        CONSULT_ACK_CHANNEL.receive(),
-                                                    ).await;
-
-                                                    // Clear pending consult slot
-                                                    {
-                                                        let mut pc_guard = PENDING_CONSULT.lock().await;
-                                                        *pc_guard = None;
-                                                    }
-
-                                                    match ack_res {
-                                                        Ok(ack) => {
-                                                            // Ack received in time!
-                                                            // Apply verifier epoch timestamp to TIME_ANCHOR and re-read time (R12 / A15)
-                                                            let (time_now, time_uncertain) = {
-                                                                let mut anchor = TIME_ANCHOR.lock().await;
-                                                                if ack.time_s > 0 {
-                                                                    anchor.update(ack.time_s, uptime_ms() as u64);
-                                                                }
-                                                                (anchor.estimate_now(uptime_ms() as u64), anchor.is_time_uncertain())
-                                                            };
-
-                                                            // Derive ack decision: if ack.entry is Some and not revoked/expired => grant, else deny
-                                                            let (ack_dec, ack_reason) = if let Some(ref e) = ack.entry {
-                                                                if (e.flags & tap_decision::FLAG_REVOKED) != 0 {
-                                                                    (Decision::Deny, tap_decision::reasons::INACTIVE)
-                                                                } else if (e.flags & tap_decision::FLAG_OVERRIDDEN_BAN) != 0 {
-                                                                    (Decision::Deny, tap_decision::reasons::OVERRIDDEN)
-                                                                } else {
-                                                                    let has_expiry = (e.flags & tap_decision::FLAG_EXPIRY_ABSENT) == 0 && e.expiry_epoch > 0;
-                                                                    if has_expiry && time_now > e.expiry_epoch && !time_uncertain {
-                                                                        (Decision::Deny, tap_decision::reasons::EXPIRED)
-                                                                    } else {
-                                                                        (Decision::Grant, tap_decision::reasons::GRANTED)
-                                                                    }
-                                                                }
-                                                            } else {
-                                                                (Decision::Deny, tap_decision::reasons::UNKNOWN_TAG)
-                                                            };
-
-                                                            if is_authoritative {
-                                                                // AUTHORITATIVE mode: actuate locally on the ack decision
-                                                                if ack_dec == Decision::Grant {
-                                                                    let _ = relay::RELAY_CHANNEL.try_send(config::RELAY_HOLD_MS);
-                                                                    let _ = PZ.try_send(BeepEvent::Granted);
-                                                                    status_led::set_state(status_led::LedState::Grant);
-                                                                    let dt = uptime_ms().saturating_sub(TAP_T0_MS.load(core::sync::atomic::Ordering::Relaxed));
-                                                                    blog!("GRANT (+{} ms since tap): {}", dt, ack_reason);
-                                                                } else {
-                                                                    let _ = PZ.try_send(BeepEvent::Denied);
-                                                                    status_led::set_state(status_led::LedState::DeniedOrOffline);
-                                                                    let dt = uptime_ms().saturating_sub(TAP_T0_MS.load(core::sync::atomic::Ordering::Relaxed));
-                                                                    blog!("DENY (+{} ms since tap): {}", dt, ack_reason);
-                                                                }
-                                                            } else {
-                                                                // SHADOW mode: actuation stays on legacy cmd! Ring-log divergence if different.
-                                                                if local_decision.decision != ack_dec || local_decision.reason != ack_reason {
-                                                                    let mut div_line = heapless::String::<128>::new();
-                                                                    if exchange::format_divergence_line(
-                                                                        local_decision.decision,
-                                                                        local_decision.reason,
-                                                                        ack_dec,
-                                                                        ack_reason,
-                                                                        &sun.uid,
-                                                                        &mut div_line,
-                                                                    ).is_ok() {
-                                                                        blog!("{}", div_line.as_str());
-                                                                    }
-                                                                }
-                                                            }
-
-                                                            // Publish final report
-                                                            let mut report_buf = heapless::String::<256>::new();
-                                                            if exchange::build_tap_payload(
-                                                                tap_id_str.as_str(),
-                                                                &sun.uid,
-                                                                sun.counter,
-                                                                &sun.cmac,
-                                                                Some(ack_dec),
-                                                                Some(ack_reason),
-                                                                local_decision.key_version,
-                                                                &mut report_buf,
-                                                            ).is_ok() {
-                                                                let _ = V2_REPORT_OUTBOUND.try_send(report_buf);
-                                                            }
-                                                        }
-                                                        Err(_) => {
-                                                            // Silence / timeout: cached decision governs in authoritative mode
-                                                            blog!("[v2] consult timeout/silence — using local cached decision");
-                                                            if is_authoritative {
-                                                                if local_decision.decision == Decision::Grant {
-                                                                    let _ = relay::RELAY_CHANNEL.try_send(config::RELAY_HOLD_MS);
-                                                                    let _ = PZ.try_send(BeepEvent::Granted);
-                                                                    status_led::set_state(status_led::LedState::Grant);
-                                                                    let dt = uptime_ms().saturating_sub(TAP_T0_MS.load(core::sync::atomic::Ordering::Relaxed));
-                                                                    blog!("GRANT (+{} ms since tap): {}", dt, local_decision.reason);
-                                                                } else {
-                                                                    let _ = PZ.try_send(BeepEvent::Denied);
-                                                                    status_led::set_state(status_led::LedState::DeniedOrOffline);
-                                                                    let dt = uptime_ms().saturating_sub(TAP_T0_MS.load(core::sync::atomic::Ordering::Relaxed));
-                                                                    blog!("DENY (+{} ms since tap): {}", dt, local_decision.reason);
-                                                                }
-                                                            }
-
-                                                            // Publish final outcome report (or queue to outbox report outbound)
-                                                            let mut report_buf = heapless::String::<256>::new();
-                                                            if exchange::build_tap_payload(
-                                                                tap_id_str.as_str(),
-                                                                &sun.uid,
-                                                                sun.counter,
-                                                                &sun.cmac,
-                                                                Some(local_decision.decision),
-                                                                Some(local_decision.reason),
-                                                                local_decision.key_version,
-                                                                &mut report_buf,
-                                                            ).is_ok() {
-                                                                let _ = V2_REPORT_OUTBOUND.try_send(report_buf);
-                                                            }
-                                                        }
+                                                    let has_expiry = (e.flags & tap_decision::FLAG_EXPIRY_ABSENT) == 0 && e.expiry_epoch > 0;
+                                                    if has_expiry && time_now > e.expiry_epoch && !time_uncertain {
+                                                        (Decision::Deny, tap_decision::reasons::EXPIRED)
+                                                    } else {
+                                                        (Decision::Grant, tap_decision::reasons::GRANTED)
                                                     }
                                                 }
-                                                status_led::set_state(status_led::LedState::MqttConnected);
+                                            } else {
+                                                (Decision::Deny, tap_decision::reasons::UNKNOWN_TAG)
+                                            };
+
+                                            if is_authoritative {
+                                                // AUTHORITATIVE mode: actuate locally on the ack decision
+                                                if ack_dec == Decision::Grant {
+                                                    let _ = relay::RELAY_CHANNEL.try_send(config::RELAY_HOLD_MS);
+                                                    let _ = PZ.try_send(BeepEvent::Granted);
+                                                    status_led::set_state(status_led::LedState::Grant);
+                                                    let dt = uptime_ms().saturating_sub(TAP_T0_MS.load(core::sync::atomic::Ordering::Relaxed));
+                                                    blog!("GRANT (+{} ms since tap): {}", dt, ack_reason);
+                                                } else {
+                                                    let _ = PZ.try_send(BeepEvent::Denied);
+                                                    status_led::set_state(status_led::LedState::DeniedOrOffline);
+                                                    let dt = uptime_ms().saturating_sub(TAP_T0_MS.load(core::sync::atomic::Ordering::Relaxed));
+                                                    blog!("DENY (+{} ms since tap): {}", dt, ack_reason);
+                                                }
+                                            } else {
+                                                // SHADOW mode: actuation stays on legacy cmd! Ring-log divergence if different.
+                                                if local_decision.decision != ack_dec || local_decision.reason != ack_reason {
+                                                    let mut div_line = heapless::String::<128>::new();
+                                                    if exchange::format_divergence_line(
+                                                        local_decision.decision,
+                                                        local_decision.reason,
+                                                        ack_dec,
+                                                        ack_reason,
+                                                        &sun.uid,
+                                                        &mut div_line,
+                                                    ).is_ok() {
+                                                        blog!("{}", div_line.as_str());
+                                                    }
+                                                }
                                             }
-                                            Err(e) => {
-                                                blog!("SUN parse error: {:?}", e);
-                                                status_led::set_state(status_led::LedState::MqttConnected);
+
+                                            // Publish final report
+                                            let mut report_buf = heapless::String::<256>::new();
+                                            if exchange::build_tap_payload(
+                                                tap_id_str.as_str(),
+                                                &sun.uid,
+                                                sun.counter,
+                                                &sun.cmac,
+                                                Some(ack_dec),
+                                                Some(ack_reason),
+                                                local_decision.key_version,
+                                                &mut report_buf,
+                                            ).is_ok() {
+                                                let _ = V2_REPORT_OUTBOUND.try_send(report_buf);
                                             }
-                                        },
-                                        Err(e) => {
-                                            blog!("NDEF URI error: {:?}", e);
-                                            status_led::set_state(status_led::LedState::MqttConnected);
+                                        }
+                                        Err(_) => {
+                                            // Silence / timeout: cached decision governs in authoritative mode
+                                            blog!("[v2] consult timeout/silence — using local cached decision");
+                                            if is_authoritative {
+                                                if local_decision.decision == Decision::Grant {
+                                                    let _ = relay::RELAY_CHANNEL.try_send(config::RELAY_HOLD_MS);
+                                                    let _ = PZ.try_send(BeepEvent::Granted);
+                                                    status_led::set_state(status_led::LedState::Grant);
+                                                    let dt = uptime_ms().saturating_sub(TAP_T0_MS.load(core::sync::atomic::Ordering::Relaxed));
+                                                    blog!("GRANT (+{} ms since tap): {}", dt, local_decision.reason);
+                                                } else {
+                                                    let _ = PZ.try_send(BeepEvent::Denied);
+                                                    status_led::set_state(status_led::LedState::DeniedOrOffline);
+                                                    let dt = uptime_ms().saturating_sub(TAP_T0_MS.load(core::sync::atomic::Ordering::Relaxed));
+                                                    blog!("DENY (+{} ms since tap): {}", dt, local_decision.reason);
+                                                }
+                                            }
+
+                                            // Publish final outcome report (or queue to outbox report outbound)
+                                            let mut report_buf = heapless::String::<256>::new();
+                                            if exchange::build_tap_payload(
+                                                tap_id_str.as_str(),
+                                                &sun.uid,
+                                                sun.counter,
+                                                &sun.cmac,
+                                                Some(local_decision.decision),
+                                                Some(local_decision.reason),
+                                                local_decision.key_version,
+                                                &mut report_buf,
+                                            ).is_ok() {
+                                                let _ = V2_REPORT_OUTBOUND.try_send(report_buf);
+                                            }
                                         }
                                     }
                                 }
-                                Err(e) => {
-                                    // Blank / unwritten tag — perfectly normal.
-                                    blog!("NDEF read: unwritten/blank tag ({:?})", e);
-                                    status_led::set_state(status_led::LedState::MqttConnected);
-                                }
                             }
+                            status_led::set_state(status_led::LedState::MqttConnected);
                         }
                     }
                 } else {

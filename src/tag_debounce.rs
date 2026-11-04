@@ -69,6 +69,7 @@ pub struct TagObservation<'a> {
 
 impl<'a> TagObservation<'a> {
     /// Helper to construct from `nfc::TagInfo`.
+    #[cfg(any(target_arch = "riscv32", target_arch = "xtensa"))]
     pub fn from_tag_info(tag: &'a crate::nfc::TagInfo) -> Self {
         let len = (tag.uid_len as usize).min(tag.uid.len());
         Self {
@@ -183,6 +184,86 @@ impl TagDebounce {
 impl Default for TagDebounce {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Bounded window for misread debounce retries (~500ms from initial detection).
+pub const MISREAD_DEBOUNCE_WINDOW: Duration = Duration::from_millis(500);
+
+/// Action emitted by MisreadDebounce after observing a read attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MisreadAction {
+    /// Definitive result reached (Grant, definitive deny, consistent-unknown x2,
+    /// or window/retries exhausted) -> commit immediately.
+    Commit,
+    /// Misread debounce requires re-attempting read -> retry.
+    Retry,
+}
+
+/// Tracks misread retry state machine for unknown_tag-class local denies.
+///
+/// Rules:
+/// - Max 2 retries (up to 3 total attempts: initial attempt 1, retries 2 and 3).
+/// - Must complete within `MISREAD_DEBOUNCE_WINDOW` (~500ms) from `t0`.
+/// - Only `unknown_tag` triggers retry. Definitive denies (and Grants) commit immediately.
+/// - If 2 consecutive attempts yield the SAME UID under `unknown_tag`, treat as
+///   consistent-unknown and commit deny immediately.
+#[derive(Debug, Clone, Copy)]
+pub struct MisreadDebounce {
+    t0: Instant,
+    attempts: u8,
+    last_unknown_uid: Option<[u8; 7]>,
+}
+
+impl MisreadDebounce {
+    /// Start a new debounce tracker at timestamp `t0`.
+    pub fn new(t0: Instant) -> Self {
+        Self {
+            t0,
+            attempts: 0,
+            last_unknown_uid: None,
+        }
+    }
+
+    /// Current attempt count (1-based after first evaluation).
+    pub fn attempts(&self) -> u8 {
+        self.attempts
+    }
+
+    /// Evaluate an observation at timestamp `now`.
+    ///
+    /// - `is_unknown_tag`: whether the local decision was Deny with reason `unknown_tag`.
+    /// - `uid`: 7-byte tag UID of the attempted read.
+    pub fn evaluate(&mut self, now: Instant, is_unknown_tag: bool, uid: &[u8; 7]) -> MisreadAction {
+        self.attempts = self.attempts.saturating_add(1);
+
+        // Non-unknown_tag decisions (Grant, or definitive denies like counter_replay,
+        // expired, inactive, overridden, cmac_fail, uncommissioned, policy_denied)
+        // commit immediately without debounce.
+        if !is_unknown_tag {
+            return MisreadAction::Commit;
+        }
+
+        // Rule: A retry that AGAIN reads the same UID in 2 consecutive read attempts
+        // is treated as a genuine unknown tag -> commit deny.
+        if let Some(prev_uid) = self.last_unknown_uid {
+            if prev_uid == *uid {
+                return MisreadAction::Commit;
+            }
+        }
+        self.last_unknown_uid = Some(*uid);
+
+        // Check if retry budget (max 2 retries -> 3 attempts total) is exhausted.
+        if self.attempts >= 3 {
+            return MisreadAction::Commit;
+        }
+
+        // Check if time window (~500ms) has elapsed.
+        if now.checked_duration_since(self.t0).unwrap_or(Duration::from_ticks(0)) >= MISREAD_DEBOUNCE_WINDOW {
+            return MisreadAction::Commit;
+        }
+
+        MisreadAction::Retry
     }
 }
 
@@ -326,5 +407,98 @@ mod tests {
         // Now tag2 emits
         let t5 = t4 + Duration::from_millis(10);
         assert!(sm.observe(t5, Some(tag2)).is_some());
+    }
+
+    #[test]
+    fn test_misread_debounce_grant_commits_immediately() {
+        let t0 = Instant::from_millis(1000);
+        let mut deb = MisreadDebounce::new(t0);
+        let uid = [0x04, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+
+        // is_unknown_tag = false (Grant)
+        assert_eq!(deb.evaluate(t0, false, &uid), MisreadAction::Commit);
+        assert_eq!(deb.attempts(), 1);
+    }
+
+    #[test]
+    fn test_misread_debounce_definitive_deny_commits_immediately() {
+        let t0 = Instant::from_millis(1000);
+        let mut deb = MisreadDebounce::new(t0);
+        let uid = [0x04, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+
+        // Definitive deny (e.g. expired, counter_replay, cmac_fail) -> is_unknown_tag is false
+        assert_eq!(deb.evaluate(t0, false, &uid), MisreadAction::Commit);
+        assert_eq!(deb.attempts(), 1);
+    }
+
+    #[test]
+    fn test_misread_debounce_recovers_to_grant() {
+        let t0 = Instant::from_millis(1000);
+        let mut deb = MisreadDebounce::new(t0);
+        let garbage_uid = [0x04, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        let clean_uid = [0x04, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+
+        // Attempt 1: garbage UID unknown_tag -> Retry
+        let t1 = t0 + Duration::from_millis(50);
+        assert_eq!(deb.evaluate(t1, true, &garbage_uid), MisreadAction::Retry);
+        assert_eq!(deb.attempts(), 1);
+
+        // Attempt 2: clean read resolves to Grant (is_unknown_tag = false) -> Commit
+        let t2 = t1 + Duration::from_millis(100);
+        assert_eq!(deb.evaluate(t2, false, &clean_uid), MisreadAction::Commit);
+        assert_eq!(deb.attempts(), 2);
+    }
+
+    #[test]
+    fn test_misread_debounce_consistent_unknown_commits_on_second_attempt() {
+        let t0 = Instant::from_millis(1000);
+        let mut deb = MisreadDebounce::new(t0);
+        let genuine_unknown_uid = [0x04, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44];
+
+        // Attempt 1: unknown_tag -> Retry
+        let t1 = t0 + Duration::from_millis(60);
+        assert_eq!(deb.evaluate(t1, true, &genuine_unknown_uid), MisreadAction::Retry);
+        assert_eq!(deb.attempts(), 1);
+
+        // Attempt 2: same UID unknown_tag -> Commit immediately
+        let t2 = t1 + Duration::from_millis(80);
+        assert_eq!(deb.evaluate(t2, true, &genuine_unknown_uid), MisreadAction::Commit);
+        assert_eq!(deb.attempts(), 2);
+    }
+
+    #[test]
+    fn test_misread_debounce_exhausted_after_3_attempts() {
+        let t0 = Instant::from_millis(1000);
+        let mut deb = MisreadDebounce::new(t0);
+        let uid1 = [1, 2, 3, 4, 5, 6, 7];
+        let uid2 = [2, 2, 3, 4, 5, 6, 7];
+        let uid3 = [3, 2, 3, 4, 5, 6, 7];
+
+        // Attempt 1: unknown_tag (uid1) -> Retry
+        assert_eq!(deb.evaluate(t0 + Duration::from_millis(20), true, &uid1), MisreadAction::Retry);
+        assert_eq!(deb.attempts(), 1);
+
+        // Attempt 2: different garbage UID (uid2) -> Retry
+        assert_eq!(deb.evaluate(t0 + Duration::from_millis(100), true, &uid2), MisreadAction::Retry);
+        assert_eq!(deb.attempts(), 2);
+
+        // Attempt 3: another UID (uid3) -> Max attempts (3) reached -> Commit
+        assert_eq!(deb.evaluate(t0 + Duration::from_millis(180), true, &uid3), MisreadAction::Commit);
+        assert_eq!(deb.attempts(), 3);
+    }
+
+    #[test]
+    fn test_misread_debounce_bounded_by_500ms_timeout() {
+        let t0 = Instant::from_millis(1000);
+        let mut deb = MisreadDebounce::new(t0);
+        let uid1 = [1, 2, 3, 4, 5, 6, 7];
+        let uid2 = [2, 2, 3, 4, 5, 6, 7];
+
+        // Attempt 1 at t0 + 10ms -> Retry
+        assert_eq!(deb.evaluate(t0 + Duration::from_millis(10), true, &uid1), MisreadAction::Retry);
+
+        // Attempt 2 at t0 + 505ms (window exceeded) -> Commit
+        assert_eq!(deb.evaluate(t0 + Duration::from_millis(505), true, &uid2), MisreadAction::Commit);
+        assert_eq!(deb.attempts(), 2);
     }
 }
