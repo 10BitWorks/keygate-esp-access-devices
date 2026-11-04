@@ -1475,6 +1475,8 @@ async fn mqtt_runner(
                 let mut drain_cursor = crate::diag::DrainCursor::idle();
                 let mut sync_assembler = SyncAssembler::<256>::new();
                 let mut last_outbox_flush_ms = uptime_ms();
+                let mut flush_idle_streak: u32 = 0;
+                let mut last_poison_log_ms: u64 = 0;
                 loop {
                     pump_iters += 1;
                     let now_ms = uptime_ms();
@@ -1711,9 +1713,9 @@ async fn mqtt_runner(
                         break;
                     }
 
-                    // 4d. Outbox flush (A19 / Plan D4): <= 1 unacked WAL record republished per pass (100 ms cadence; paused during OTA)
+                    // 4d. Outbox flush (A19 / Plan D4): <= 1 unacked WAL record republished per pass (100 ms cadence; backed off to 1000 ms on idle; paused during OTA)
                     #[cfg(any(target_arch = "riscv32", target_arch = "xtensa"))]
-                    if !ota::transfer_active() && now_ms.saturating_sub(last_outbox_flush_ms) >= 100 {
+                    if !ota::transfer_active() && now_ms.saturating_sub(last_outbox_flush_ms) >= if flush_idle_streak > 0 { 1000 } else { 100 } {
                         last_outbox_flush_ms = now_ms;
                         let mut flush_payload: Option<heapless::String<256>> = None;
                         {
@@ -1762,6 +1764,13 @@ async fn mqtt_runner(
                                         ).is_ok() {
                                             flush_payload = Some(p_buf);
                                         }
+                                    } else {
+                                        let now_u64 = now_ms as u64;
+                                        if now_u64.saturating_sub(last_poison_log_ms) >= 60_000 {
+                                            blog!("[wal] poison outbox head: seq={} len={} — skipping (advancing watermark)", rec.tap_seq, rec.payload_len);
+                                            last_poison_log_ms = now_u64;
+                                        }
+                                        store.ack_up_to(rec.tap_seq.max(1));
                                     }
                                 }
                             }
@@ -1771,8 +1780,11 @@ async fn mqtt_runner(
                             let pkt = Publication::new(v2_report_topic.as_str(), report_body.as_str())
                                 .qos(minimq::QoS::AtLeastOnce);
                             match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
-                                Ok(Ok(_)) => {}
+                                Ok(Ok(_)) => {
+                                    flush_idle_streak = 0;
+                                }
                                 Ok(Err(e)) => {
+                                    flush_idle_streak = flush_idle_streak.saturating_add(1);
                                     if mqtt_error::handle_publish_error(&e, v2_report_topic.as_str(), &mut deny_limiter, uptime_ms()) == SessionAction::Teardown {
                                         blog!("[v2] outbox flush publish error: {:?}", e);
                                         pub_err = true;
@@ -1780,6 +1792,7 @@ async fn mqtt_runner(
                                     }
                                 }
                                 Err(_) => {
+                                    flush_idle_streak = flush_idle_streak.saturating_add(1);
                                     blog!("[v2] outbox flush publish timeout (5s)");
                                     pub_err = true;
                                 }
@@ -1787,6 +1800,8 @@ async fn mqtt_runner(
                             if pub_err {
                                 break;
                             }
+                        } else {
+                            flush_idle_streak = flush_idle_streak.saturating_add(1);
                         }
 
                         // 4e. Wear-bounded compaction check: compact unacked records if acked count >= threshold

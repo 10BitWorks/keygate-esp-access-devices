@@ -687,7 +687,7 @@ impl<F: RawFlash> KeygateStore<F> {
     /// Mark records up to `tap_seq` as acknowledged by the verifier.
     pub fn ack_up_to(&mut self, tap_seq: u64) {
         if tap_seq > self.outbox_acked_up_to {
-            self.outbox_acked_up_to = tap_seq;
+            self.outbox_acked_up_to = tap_seq.min(self.next_tap_seq);
         }
     }
 
@@ -1301,6 +1301,11 @@ mod tests {
         store.ack_up_to(4);
         assert!(store.first_unacked_record(8).unwrap().is_none());
 
+        // Clamp test: ack_up_to(u64::MAX) leaves watermark == next_tap_seq
+        let next_seq = store.next_tap_seq();
+        store.ack_up_to(u64::MAX);
+        assert_eq!(store.outbox_acked_up_to(), next_seq);
+
         // Bounded scan limit test on fresh store:
         let flash2 = MockFlash::new(KEYGATE_SIZE as usize);
         let mut store2 = KeygateStore::init(flash2).expect("init2");
@@ -1315,6 +1320,11 @@ mod tests {
         assert!(store2.first_unacked_record(2).unwrap().is_none());
         // If scan limit is 4, it inspects up to index 3 and finds record 3 (tap_seq 3 > 2)
         assert_eq!(store2.first_unacked_record(4).unwrap().unwrap().tap_seq, 3);
+
+        // Poison skip semantics: advancing watermark past poison head returns the next record
+        // Suppose record 3 is a poison head; advancing watermark via ack_up_to(3) skips it
+        store2.ack_up_to(3.max(1));
+        assert_eq!(store2.first_unacked_record(4).unwrap().unwrap().tap_seq, 4);
     }
 
     #[test]
