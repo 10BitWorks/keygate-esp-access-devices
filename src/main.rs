@@ -26,6 +26,7 @@ mod flash_dev;
 mod keygate_store;
 mod nfc;
 mod node;
+mod mqtt_error;
 mod ntag424;
 mod tap_decision;
 mod ota;

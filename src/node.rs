@@ -35,6 +35,7 @@ use crate::{
 use crate::ota;
 use crate::piezo::{self, BeepEvent};
 use crate::piezo::PIEZO_CHANNEL as PZ;
+use crate::mqtt_error::{self, DenyRateLimiter, SessionAction};
 
 /// Outbound authentication requests from the independent NFC reader to MQTT.
 /// Capacity 8 buffers taps during brief network disconnects or broker retries.
@@ -1119,6 +1120,8 @@ async fn mqtt_runner(
         current
     }
 
+    let mut deny_limiter = DenyRateLimiter::<8>::new(60_000);
+
     loop {
         cycle += 1;
         // HARD rate floor: this loop may never cycle faster than 1 Hz. A hot
@@ -1335,11 +1338,13 @@ async fn mqtt_runner(
                         LAST_ONLINE_MS.store(uptime_ms(), core::sync::atomic::Ordering::Relaxed);
                     }
                     Ok(Err(e)) => {
-                        blog!("[mqtt] presence publish failed: {:?}", e);
-                        status_led::set_state(status_led::LedState::DeniedOrOffline);
-                        check_probation_deadline().await;
-                        Timer::after(Duration::from_secs(next_backoff(&mut backoff_secs))).await;
-                        continue;
+                        if mqtt_error::handle_publish_error(&e, presence_topic.as_str(), &mut deny_limiter, uptime_ms()) == SessionAction::Teardown {
+                            blog!("[mqtt] presence publish failed: {:?}", e);
+                            status_led::set_state(status_led::LedState::DeniedOrOffline);
+                            check_probation_deadline().await;
+                            Timer::after(Duration::from_secs(next_backoff(&mut backoff_secs))).await;
+                            continue;
+                        }
                     }
                     Err(_) => {
                         blog!("[mqtt] presence publish timeout (5s)");
@@ -1448,7 +1453,17 @@ async fn mqtt_runner(
                         blog!("[v2] publishing hello (gen: {}, outbox: {})", roster_gen, outbox_depth);
                         let pkt = Publication::new(v2_hello_topic.as_str(), hello_buf.as_str())
                             .qos(minimq::QoS::AtLeastOnce);
-                        let _ = embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await;
+                        match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => {
+                                if mqtt_error::handle_publish_error(&e, v2_hello_topic.as_str(), &mut deny_limiter, uptime_ms()) == SessionAction::Teardown {
+                                    blog!("[v2] hello publish error: {:?}", e);
+                                }
+                            }
+                            Err(_) => {
+                                blog!("[v2] hello publish timeout (5s)");
+                            }
+                        }
                     }
                 }
 
@@ -1482,8 +1497,10 @@ async fn mqtt_runner(
                                 LAST_ONLINE_MS.store(last_online_ms, core::sync::atomic::Ordering::Relaxed);
                             }
                             Ok(Err(e)) => {
-                                blog!("[mqtt] presence refresh publish failed: {:?}", e);
-                                break;
+                                if mqtt_error::handle_publish_error(&e, presence_topic.as_str(), &mut deny_limiter, uptime_ms()) == SessionAction::Teardown {
+                                    blog!("[mqtt] presence refresh publish failed: {:?}", e);
+                                    break;
+                                }
                             }
                             Err(_) => {
                                 blog!("[mqtt] presence refresh publish timeout (5s)");
@@ -1525,9 +1542,11 @@ async fn mqtt_runner(
                                 match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
                                     Ok(Ok(_)) => {}
                                     Ok(Err(e)) => {
-                                        blog!("[mqtt] drain publish error: {:?}", e);
-                                        pub_err = true;
-                                        break;
+                                        if mqtt_error::handle_publish_error(&e, v2_diag_topic.as_str(), &mut deny_limiter, uptime_ms()) == SessionAction::Teardown {
+                                            blog!("[mqtt] drain publish error: {:?}", e);
+                                            pub_err = true;
+                                            break;
+                                        }
                                     }
                                     Err(_) => {
                                         blog!("[mqtt] drain publish timeout (5s)");
@@ -1553,9 +1572,11 @@ async fn mqtt_runner(
                         match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
                             Ok(Ok(_)) => {}
                             Ok(Err(e)) => {
-                                blog!("[mqtt] log publish error: {:?}", e);
-                                pub_err = true;
-                                break;
+                                if mqtt_error::handle_publish_error(&e, log_topic.as_str(), &mut deny_limiter, uptime_ms()) == SessionAction::Teardown {
+                                    blog!("[mqtt] log publish error: {:?}", e);
+                                    pub_err = true;
+                                    break;
+                                }
                             }
                             Err(_) => {
                                 blog!("[mqtt] log publish timeout (5s)");
@@ -1574,9 +1595,11 @@ async fn mqtt_runner(
                         match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
                             Ok(Ok(_)) => {}
                             Ok(Err(e)) => {
-                                blog!("[mqtt] auth publish error: {:?}", e);
-                                pub_err = true;
-                                break;
+                                if mqtt_error::handle_publish_error(&e, auth_topic.as_str(), &mut deny_limiter, uptime_ms()) == SessionAction::Teardown {
+                                    blog!("[mqtt] auth publish error: {:?}", e);
+                                    pub_err = true;
+                                    break;
+                                }
                             }
                             Err(_) => {
                                 blog!("[mqtt] auth publish timeout (5s)");
@@ -1597,9 +1620,11 @@ async fn mqtt_runner(
                         match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
                             Ok(Ok(_)) => {}
                             Ok(Err(e)) => {
-                                blog!("[mqtt] claim publish error: {:?}", e);
-                                pub_err = true;
-                                break;
+                                if mqtt_error::handle_publish_error(&e, claim_topic.as_str(), &mut deny_limiter, uptime_ms()) == SessionAction::Teardown {
+                                    blog!("[mqtt] claim publish error: {:?}", e);
+                                    pub_err = true;
+                                    break;
+                                }
                             }
                             Err(_) => {
                                 blog!("[mqtt] claim publish timeout (5s)");
@@ -1621,9 +1646,11 @@ async fn mqtt_runner(
                         match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
                             Ok(Ok(_)) => {}
                             Ok(Err(e)) => {
-                                blog!("[mqtt] done report publish error: {:?}", e);
-                                pub_err = true;
-                                break;
+                                if mqtt_error::handle_publish_error(&e, done_topic.as_str(), &mut deny_limiter, uptime_ms()) == SessionAction::Teardown {
+                                    blog!("[mqtt] done report publish error: {:?}", e);
+                                    pub_err = true;
+                                    break;
+                                }
                             }
                             Err(_) => {
                                 blog!("[mqtt] done report publish timeout (5s)");
@@ -1643,9 +1670,11 @@ async fn mqtt_runner(
                         match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
                             Ok(Ok(_)) => {}
                             Ok(Err(e)) => {
-                                blog!("[v2] tap consult publish error: {:?}", e);
-                                pub_err = true;
-                                break;
+                                if mqtt_error::handle_publish_error(&e, v2_tap_topic.as_str(), &mut deny_limiter, uptime_ms()) == SessionAction::Teardown {
+                                    blog!("[v2] tap consult publish error: {:?}", e);
+                                    pub_err = true;
+                                    break;
+                                }
                             }
                             Err(_) => {
                                 blog!("[v2] tap consult publish timeout (5s)");
@@ -1665,9 +1694,11 @@ async fn mqtt_runner(
                         match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
                             Ok(Ok(_)) => {}
                             Ok(Err(e)) => {
-                                blog!("[v2] report publish error: {:?}", e);
-                                pub_err = true;
-                                break;
+                                if mqtt_error::handle_publish_error(&e, v2_report_topic.as_str(), &mut deny_limiter, uptime_ms()) == SessionAction::Teardown {
+                                    blog!("[v2] report publish error: {:?}", e);
+                                    pub_err = true;
+                                    break;
+                                }
                             }
                             Err(_) => {
                                 blog!("[v2] report publish timeout (5s)");
@@ -1742,8 +1773,11 @@ async fn mqtt_runner(
                             match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
                                 Ok(Ok(_)) => {}
                                 Ok(Err(e)) => {
-                                    blog!("[v2] outbox flush publish error: {:?}", e);
-                                    pub_err = true;
+                                    if mqtt_error::handle_publish_error(&e, v2_report_topic.as_str(), &mut deny_limiter, uptime_ms()) == SessionAction::Teardown {
+                                        blog!("[v2] outbox flush publish error: {:?}", e);
+                                        pub_err = true;
+                                        break;
+                                    }
                                 }
                                 Err(_) => {
                                     blog!("[v2] outbox flush publish timeout (5s)");
@@ -1788,9 +1822,11 @@ async fn mqtt_runner(
                         match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
                             Ok(Ok(_)) => {}
                             Ok(Err(e)) => {
-                                blog!("[mqtt] ota status publish failed: {:?}", e);
-                                pub_err = true;
-                                break;
+                                if mqtt_error::handle_publish_error(&e, ota_status_topic.as_str(), &mut deny_limiter, uptime_ms()) == SessionAction::Teardown {
+                                    blog!("[mqtt] ota status publish failed: {:?}", e);
+                                    pub_err = true;
+                                    break;
+                                }
                             }
                             Err(_) => {
                                 blog!("[mqtt] ota status publish timeout (5s)");
@@ -1892,8 +1928,10 @@ async fn mqtt_runner(
                                             match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
                                                 Ok(Ok(_)) => {}
                                                 Ok(Err(e)) => {
-                                                    blog!("[mqtt] claim publish error: {:?}", e);
-                                                    break;
+                                                    if mqtt_error::handle_publish_error(&e, claim_topic.as_str(), &mut deny_limiter, uptime_ms()) == SessionAction::Teardown {
+                                                        blog!("[mqtt] claim publish error: {:?}", e);
+                                                        break;
+                                                    }
                                                 }
                                                 Err(_) => {
                                                     blog!("[mqtt] claim publish timeout (5s)");
@@ -1914,8 +1952,10 @@ async fn mqtt_runner(
                                             match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
                                                 Ok(Ok(_)) => {}
                                                 Ok(Err(e)) => {
-                                                    blog!("[mqtt] done report publish error: {:?}", e);
-                                                    break;
+                                                    if mqtt_error::handle_publish_error(&e, done_topic.as_str(), &mut deny_limiter, uptime_ms()) == SessionAction::Teardown {
+                                                        blog!("[mqtt] done report publish error: {:?}", e);
+                                                        break;
+                                                    }
                                                 }
                                                 Err(_) => {
                                                     blog!("[mqtt] done report publish timeout (5s)");
@@ -2031,12 +2071,14 @@ async fn mqtt_runner(
                             Timer::after(Duration::from_millis(15)).await;
                         }
                         Ok(Err(e)) => {
-                            blog!("mqtt poll error: {:?}", e);
-                            // Back off before reconnecting: a flapping link
-                            // otherwise hot-cycles TCP+MQTT setup at line
-                            // rate and hammers the broker.
-                            Timer::after(Duration::from_secs(next_backoff(&mut backoff_secs))).await;
-                            break;
+                            if mqtt_error::handle_poll_error(&e, &mut deny_limiter, uptime_ms()) == SessionAction::Teardown {
+                                blog!("mqtt poll error: {:?}", e);
+                                // Back off before reconnecting: a flapping link
+                                // otherwise hot-cycles TCP+MQTT setup at line
+                                // rate and hammers the broker.
+                                Timer::after(Duration::from_secs(next_backoff(&mut backoff_secs))).await;
+                                break;
+                            }
                         }
                         Err(_) => {
                             // 100 ms timeout with no incoming publish packet: loop to service outbound queues
