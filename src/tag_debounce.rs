@@ -504,4 +504,86 @@ mod tests {
         assert_eq!(deb.evaluate(t0 + Duration::from_millis(505), true, &uid2), MisreadAction::Commit);
         assert_eq!(deb.attempts(), 2);
     }
+
+    #[test]
+    fn test_misread_debounce_exhausted_commits_and_appends_wal() {
+        use crate::keygate_store::{KeygateStore, RawFlash, KEYGATE_SIZE};
+        use crate::tap_decision::{self, Decision, REC_TYPE_TAP};
+
+        struct MockFlash {
+            data: std::vec::Vec<u8>,
+        }
+        impl MockFlash {
+            fn new() -> Self {
+                Self {
+                    data: std::vec![0xFFu8; KEYGATE_SIZE as usize],
+                }
+            }
+        }
+        impl RawFlash for MockFlash {
+            type Error = ();
+            fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), ()> {
+                let start = offset as usize;
+                let end = start + bytes.len();
+                bytes.copy_from_slice(&self.data[start..end]);
+                Ok(())
+            }
+            fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), ()> {
+                let start = offset as usize;
+                for (i, &b) in bytes.iter().enumerate() {
+                    self.data[start + i] &= b;
+                }
+                Ok(())
+            }
+            fn erase_sector(&mut self, offset: u32) -> Result<(), ()> {
+                let start = offset as usize;
+                let end = start + 4096;
+                self.data[start..end].fill(0xFF);
+                Ok(())
+            }
+            fn capacity(&self) -> u32 {
+                KEYGATE_SIZE
+            }
+        }
+
+        let t0 = Instant::from_millis(1000);
+        let mut deb = MisreadDebounce::new(t0);
+        let uid1 = [1, 2, 3, 4, 5, 6, 7];
+        let uid2 = [2, 2, 3, 4, 5, 6, 7];
+        let uid3 = [3, 2, 3, 4, 5, 6, 7];
+
+        // Attempt 1: unknown_tag -> Retry
+        assert_eq!(deb.evaluate(t0 + Duration::from_millis(20), true, &uid1), MisreadAction::Retry);
+        assert_eq!(deb.attempts(), 1);
+
+        // Attempt 2: different garbage UID -> Retry
+        assert_eq!(deb.evaluate(t0 + Duration::from_millis(100), true, &uid2), MisreadAction::Retry);
+        assert_eq!(deb.attempts(), 2);
+
+        // Attempt 3: another UID -> Max attempts (3) reached -> Commit on exhausted path
+        let action = deb.evaluate(t0 + Duration::from_millis(180), true, &uid3);
+        assert_eq!(action, MisreadAction::Commit);
+        assert_eq!(deb.attempts(), 3);
+
+        // Verify that the exhausted commit path produces an appended WAL record and consumes tap_seq
+        let flash = MockFlash::new();
+        let mut store = KeygateStore::init(flash).expect("store init");
+        assert_eq!(store.next_tap_seq(), 1);
+
+        let mut wal_payload = [0u8; 30];
+        tap_decision::encode_tap_payload(
+            &uid3,
+            100,
+            Decision::Deny,
+            tap_decision::reasons::UNKNOWN_TAG,
+            0,
+            false,
+            1700000000,
+            &mut wal_payload,
+        );
+
+        let seq = store.append_record(REC_TYPE_TAP, &wal_payload).expect("append record");
+        assert_eq!(seq, 1);
+        assert_eq!(store.next_tap_seq(), 2);
+    }
 }

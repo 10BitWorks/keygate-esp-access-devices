@@ -386,8 +386,16 @@ async fn nfc_runner<I: pn532::Interface>(
                             let mut resolved_local_decision = None;
                             let mut resolved_is_uncommissioned = true;
                             let mut resolved_is_authoritative = false;
-                            let mut resolved_tap_seq: u64 = 0;
+                            let mut resolved_time_now = 0u32;
+                            let mut resolved_time_uncertain = true;
                             let mut committed = false;
+
+                            let mut last_unknown_sun: Option<ntag424::SunParams> = None;
+                            let mut last_unknown_decision: Option<tap_decision::TapDecision> = None;
+                            let mut last_unknown_uncommissioned = true;
+                            let mut last_unknown_authoritative = false;
+                            let mut last_unknown_time_now = 0u32;
+                            let mut last_unknown_time_uncertain = true;
 
                             while !committed {
                                 let mut read_res = Err(ntag424::NdefError::Transport);
@@ -476,6 +484,13 @@ async fn nfc_runner<I: pn532::Interface>(
 
                                                     match action {
                                                         tag_debounce::MisreadAction::Retry => {
+                                                            last_unknown_sun = Some(sun);
+                                                            last_unknown_decision = Some(local_decision);
+                                                            last_unknown_uncommissioned = is_uncommissioned;
+                                                            last_unknown_authoritative = is_authoritative;
+                                                            last_unknown_time_now = time_now;
+                                                            last_unknown_time_uncertain = time_uncertain;
+
                                                             // Check if tag is still in field before retrying
                                                             if nfc::is_target_present(pn, 1).await {
                                                                 // Yield briefly with bounded wait before next read
@@ -484,6 +499,13 @@ async fn nfc_runner<I: pn532::Interface>(
                                                             } else {
                                                                 // Tag left field during debounce: exhaust and commit current deny
                                                                 blog!("[tap] misread debounce exhausted — committing unknown_tag deny");
+                                                                resolved_sun = last_unknown_sun.take();
+                                                                resolved_local_decision = last_unknown_decision.take();
+                                                                resolved_is_uncommissioned = last_unknown_uncommissioned;
+                                                                resolved_is_authoritative = last_unknown_authoritative;
+                                                                resolved_time_now = last_unknown_time_now;
+                                                                resolved_time_uncertain = last_unknown_time_uncertain;
+                                                                committed = true;
                                                             }
                                                         }
                                                         tag_debounce::MisreadAction::Commit => {
@@ -497,59 +519,60 @@ async fn nfc_runner<I: pn532::Interface>(
                                                                     blog!("[tap] misread debounce exhausted — committing unknown_tag deny");
                                                                 }
                                                             }
+                                                            resolved_sun = Some(sun);
+                                                            resolved_local_decision = Some(local_decision);
+                                                            resolved_is_uncommissioned = is_uncommissioned;
+                                                            resolved_is_authoritative = is_authoritative;
+                                                            resolved_time_now = time_now;
+                                                            resolved_time_uncertain = time_uncertain;
+                                                            committed = true;
                                                         }
                                                     }
-
-                                                    // Commit point reached: append WAL record BEFORE any publish or actuation
-                                                    let mut tap_seq: u64 = 0;
-                                                    #[cfg(any(target_arch = "riscv32", target_arch = "xtensa"))]
-                                                    {
-                                                        let mut store_guard = STORE.lock().await;
-                                                        if let Some(store) = store_guard.as_mut() {
-                                                            let mut wal_payload = [0u8; 30];
-                                                            tap_decision::encode_tap_payload(
-                                                                &sun.uid,
-                                                                sun.counter,
-                                                                local_decision.decision,
-                                                                local_decision.reason,
-                                                                local_decision.key_version.unwrap_or(0) as u8,
-                                                                time_uncertain,
-                                                                time_now,
-                                                                &mut wal_payload,
-                                                            );
-                                                            match store.append_record(tap_decision::REC_TYPE_TAP, &wal_payload) {
-                                                                Ok(seq) => {
-                                                                    tap_seq = seq;
-                                                                    blog!("[wal] append tap_seq:{}", seq);
-                                                                }
-                                                                Err(_) => {
-                                                                    blog!("[wal] append error");
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-
-                                                    resolved_sun = Some(sun);
-                                                    resolved_local_decision = Some(local_decision);
-                                                    resolved_is_uncommissioned = is_uncommissioned;
-                                                    resolved_is_authoritative = is_authoritative;
-                                                    resolved_tap_seq = tap_seq;
-                                                    committed = true;
                                                 }
                                                 Err(e) => {
-                                                    blog!("SUN parse error: {:?}", e);
+                                                    if let (Some(sun), Some(dec)) = (last_unknown_sun.take(), last_unknown_decision.take()) {
+                                                        blog!("[tap] misread debounce exhausted — committing unknown_tag deny");
+                                                        resolved_sun = Some(sun);
+                                                        resolved_local_decision = Some(dec);
+                                                        resolved_is_uncommissioned = last_unknown_uncommissioned;
+                                                        resolved_is_authoritative = last_unknown_authoritative;
+                                                        resolved_time_now = last_unknown_time_now;
+                                                        resolved_time_uncertain = last_unknown_time_uncertain;
+                                                    } else {
+                                                        blog!("SUN parse error: {:?}", e);
+                                                    }
                                                     committed = true;
                                                 }
                                             },
                                             Err(e) => {
-                                                blog!("NDEF URI error: {:?}", e);
+                                                if let (Some(sun), Some(dec)) = (last_unknown_sun.take(), last_unknown_decision.take()) {
+                                                    blog!("[tap] misread debounce exhausted — committing unknown_tag deny");
+                                                    resolved_sun = Some(sun);
+                                                    resolved_local_decision = Some(dec);
+                                                    resolved_is_uncommissioned = last_unknown_uncommissioned;
+                                                    resolved_is_authoritative = last_unknown_authoritative;
+                                                    resolved_time_now = last_unknown_time_now;
+                                                    resolved_time_uncertain = last_unknown_time_uncertain;
+                                                } else {
+                                                    blog!("NDEF URI error: {:?}", e);
+                                                }
                                                 committed = true;
                                             }
                                         }
                                     }
                                     Err(e) => {
-                                        // Blank / unwritten tag — perfectly normal.
-                                        blog!("NDEF read: unwritten/blank tag ({:?})", e);
+                                        if let (Some(sun), Some(dec)) = (last_unknown_sun.take(), last_unknown_decision.take()) {
+                                            blog!("[tap] misread debounce exhausted — committing unknown_tag deny");
+                                            resolved_sun = Some(sun);
+                                            resolved_local_decision = Some(dec);
+                                            resolved_is_uncommissioned = last_unknown_uncommissioned;
+                                            resolved_is_authoritative = last_unknown_authoritative;
+                                            resolved_time_now = last_unknown_time_now;
+                                            resolved_time_uncertain = last_unknown_time_uncertain;
+                                        } else {
+                                            // Blank / unwritten tag — perfectly normal.
+                                            blog!("NDEF read: unwritten/blank tag ({:?})", e);
+                                        }
                                         committed = true;
                                     }
                                 }
@@ -558,7 +581,37 @@ async fn nfc_runner<I: pn532::Interface>(
                             if let (Some(sun), Some(local_decision)) = (resolved_sun, resolved_local_decision) {
                                 let is_uncommissioned = resolved_is_uncommissioned;
                                 let is_authoritative = resolved_is_authoritative;
-                                let tap_seq = resolved_tap_seq;
+                                let time_now = resolved_time_now;
+                                let time_uncertain = resolved_time_uncertain;
+
+                                // Commit point reached: append WAL record BEFORE any publish or actuation
+                                let mut tap_seq: u64 = 0;
+                                #[cfg(any(target_arch = "riscv32", target_arch = "xtensa"))]
+                                {
+                                    let mut store_guard = STORE.lock().await;
+                                    if let Some(store) = store_guard.as_mut() {
+                                        let mut wal_payload = [0u8; 30];
+                                        tap_decision::encode_tap_payload(
+                                            &sun.uid,
+                                            sun.counter,
+                                            local_decision.decision,
+                                            local_decision.reason,
+                                            local_decision.key_version.unwrap_or(0) as u8,
+                                            time_uncertain,
+                                            time_now,
+                                            &mut wal_payload,
+                                        );
+                                        match store.append_record(tap_decision::REC_TYPE_TAP, &wal_payload) {
+                                            Ok(seq) => {
+                                                tap_seq = seq;
+                                                blog!("[wal] append tap_seq:{}", seq);
+                                            }
+                                            Err(_) => {
+                                                blog!("[wal] append error");
+                                            }
+                                        }
+                                    }
+                                }
 
                                 // 3. Ring-log tap local decision at default Ring tier
                                 blog!("tap local={}/{}", local_decision.decision.as_str(), local_decision.reason);
