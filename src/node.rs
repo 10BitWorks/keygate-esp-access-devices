@@ -2132,7 +2132,7 @@ async fn mqtt_runner(
 
                                     // 3. Mark outbox WAL record acknowledged if matching tap_id
                                     #[cfg(any(target_arch = "riscv32", target_arch = "xtensa"))]
-                                    {
+                                    if !matched {
                                         // tap_id format: "<device_id>:<seq-decimal>"
                                         if let Some(pos) = ack.tap_id.find(':') {
                                             if let Ok(seq) = ack.tap_id[pos + 1..].parse::<u64>() {
