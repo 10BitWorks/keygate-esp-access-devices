@@ -2130,9 +2130,13 @@ async fn mqtt_runner(
                                         let _ = CONSULT_ACK_CHANNEL.try_send(ack.clone());
                                     }
 
-                                    // 3. Mark outbox WAL record acknowledged if matching tap_id
+                                    // 3. Advance outbox watermark ONLY on unambiguous report acks
+                                    // (verifier 0.5.3+: report acks carry entry=None + counter_floor=0;
+                                    // consult verdict acks always carry an entry — including late ones
+                                    // arriving after PENDING_CONSULT timed out, which must never orphan
+                                    // pending offline records).
                                     #[cfg(any(target_arch = "riscv32", target_arch = "xtensa"))]
-                                    if !matched {
+                                    if ack.entry.is_none() && ack.counter_floor == 0 {
                                         // tap_id format: "<device_id>:<seq-decimal>"
                                         if let Some(pos) = ack.tap_id.find(':') {
                                             if let Ok(seq) = ack.tap_id[pos + 1..].parse::<u64>() {
