@@ -110,6 +110,8 @@ async fn net_task(
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
+    crate::blog!("boot: reset_reason={:?}", esp_hal::system::reset_reason());
+
     // Boot stamp: which build is running. Mirrored into the diag ring so the
     // first MQTT connect publishes it to `access/<id>/log`.
     crate::blog!(
