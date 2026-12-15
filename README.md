@@ -79,6 +79,40 @@ channel). Patterns (`freq Hz × ms`, gap-separated for multi-tone):
 | Provision OK | 2600/3200/4000 × 120 | ascending triple |
 | Provision failed | 3500/2600/2000 × 150 | descending triple |
 | Boot complete | 2600 × 60 | single chirp |
+| Doorbell card rung | 2637 × 100, 60, 60, 100, 100, 120, 240 | "shave and a haircut" knock |
+
+### Doorbell Card (`bell`)
+
+There is no doorbell button outside. A plain card whose text says **BELL**
+rings the shop doorbell when tapped on the reader:
+
+- **Card:** any default-key MIFARE Classic 1K/4K (or Ultralight/NTAG21x)
+  holding the text `BELL` either as an NDEF Text record (NFC Tools / NXP
+  TagWriter) or as raw ASCII in a data block (MIFARE Classic Tool). Matched
+  case-insensitively as a whole word — `bell`, ` Bell ` work; `DOORBELL`
+  does not. No enrollment, no roster row: the text *is* the card.
+- **Flow:** non-DNA tap → the reader scans the card's sectors with the
+  default keys (≤ 1.5 s, no retries) → on a match it publishes to MQTT
+  topic `bell` (QoS 1). Once the broker acknowledges, the piezo plays the
+  knock pattern above so the visitor hears the acknowledgement; a ring that
+  was dropped or failed plays the denied jingle instead. Nothing is sent to
+  the verifier beyond the usual non-DNA tap record; the relay is never
+  touched.
+- **Bell side:** `10BitWorks/BELL` (ESP8266) subscribes to `bell` and plays
+  a CSV of milliseconds as ring, pause, ring, pause … — the payload is
+  `200,250,100,150,100,150,200,500,200,300,250,350,400,500` ("shave and a
+  haircut — two bits").
+- **Broker:** the reader's principal needs `publish` on `bell` (EMQX
+  built-in-database rule). With `deny_action = ignore` a missing rule is a
+  silent drop: the log says `bell: rang` but nothing sounds — check the ACL
+  first. Gate-role readers get the rule from `emqx-device`.
+- **Limits:** one ring per 5 s per reader; a ring request older than 3 s
+  (broker was down) is dropped rather than played late. Logic lives in
+  `src/bell.rs` (pure, host-tested); card I/O in `node.rs`.
+
+MIFARE Classic note: authentication uses the **last four** UID bytes on
+7-byte-UID cards (NXP AN10927 §3.2.5), which is what the common 7-byte
+"Classic 1K" compat cards carry.
 
 ### Tap-to-Enroll Provisioning (writer-role nodes)
 

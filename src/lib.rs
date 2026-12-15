@@ -21,6 +21,7 @@ pub mod ntag424;
 pub mod diag;
 pub mod cmd;
 pub mod auth_msg;
+pub mod bell;
 pub mod reader_supervisor;
 pub mod piezo;
 pub mod provision;

@@ -31,6 +31,7 @@
 - **MQTT Cmd Topic:** Listen for door commands on `access/<device_id>/cmd`.
 - **MQTT Presence Topic:** Retained LWT offline and online on `access/<device_id>/presence`.
 - **Logging:** Runtime diagnostics `blog!` lines stream LIVE to `access/<device_id>/log` (QoS0, drop-on-full) while MQTT is connected, and the 64-line diag ring re-flushes (up to 12 lines) at every (re)connect for pre-connect coverage. Serial keeps ALL `println!` output unchanged. Never convert loop-rate lines (>~1 Hz, e.g. `[mqtt-cycle]`, `[mqtt] rx`, APDU/spy hex traces) to `blog!`.
+- **MQTT Bell Topic (2026-12-14):** A doorbell card (any default-key MIFARE Classic / Ultralight whose text is `BELL`, as NDEF Text record or raw block ASCII — matched case-insensitively as a whole word) makes the reader publish `bell` (QoS 1) with the shave-and-a-haircut CSV; the relay is never touched and no verifier round-trip is involved. Constants and matching live in `src/bell.rs` (pure, host-tested). The reader principal needs `publish bell` in the broker ACL — with `deny_action = ignore` a missing rule is a silent drop (`bell: rang` still logs). MIFARE Classic authentication uses the **last four** UID bytes on 7-byte cards (NXP AN10927 §3.2.5); never "fix" it back to the first four.
 
 # Resources
 

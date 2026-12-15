@@ -130,11 +130,14 @@ pub enum MifareKeyType {
 
 /// Build InDataExchange payload for MIFARE Classic authentication.
 ///
-/// Frame layout (12 bytes):
-/// `[target, 0x60|0x61, block, key[0..6], uid[0..4]]`
+/// Frame layout (13 bytes):
+/// `[target, 0x60|0x61, block, key[0..6], uid[len-4..len]]`
 ///
-/// Note: Classic uses the first 4 bytes of UID for authentication even on
-/// cascade-level / 7-byte tags.
+/// Classic takes exactly four UID bytes: the whole UID of a 4-byte card,
+/// or the **last four** of a 7-byte card (cascade level 2, `UID3..UID6`).
+/// The first four of a 7-byte UID are `CT, UID0, UID1, UID2` and only apply
+/// to the unsupported "shortcut" activation — with them the card never
+/// authenticates (NXP AN10927 §3.2.5; same rule as libnfc / ESPHome).
 pub fn build_mifare_auth_frame(
     target: u8,
     key_type: MifareKeyType,
@@ -150,7 +153,7 @@ pub fn build_mifare_auth_frame(
     frame[1] = key_type as u8;
     frame[2] = block;
     frame[3..9].copy_from_slice(key);
-    frame[9..13].copy_from_slice(&uid[..4]);
+    frame[9..13].copy_from_slice(&uid[uid.len() - 4..]);
     Some(frame)
 }
 
@@ -327,13 +330,14 @@ mod tests {
             ]
         );
 
-        // 7-byte UID uses first 4 bytes
-        let uid7 = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE];
+        // 7-byte UID: the LAST four bytes (cascade level 2) authenticate —
+        // CT,UID0..UID2 never do on a real card.
+        let uid7 = [0x04, 0x33, 0x18, 0xEA, 0x70, 0x32, 0x80];
         let frame7 = build_mifare_auth_frame(1, MifareKeyType::KeyB, 7, &key, &uid7).unwrap();
         assert_eq!(
             frame7,
             [
-                1, 0x61, 7, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x12, 0x34, 0x56, 0x78
+                1, 0x61, 7, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xEA, 0x70, 0x32, 0x80
             ]
         );
 
