@@ -2,16 +2,19 @@
 //!
 //! Provides:
 //! - Pure tag classification table matching ATQA + SAK against NFC standards.
-//! - MIFARE Classic default-key sector authentication & read frame builders.
-//! - MIFARE Ultralight read frame builders.
-//! - Printable-ASCII string extractor and ROT13 email address decoder for legacy cards.
-//! - NDEF message URI extractor.
+//! - MIFARE Classic public default keys and sector authentication / read frame builders.
+//! - NDEF message TLV locator (used for the doorbell card's Text record).
 //!
 //! # Standards Reference
 //! - ISO/IEC 14443-3: ATQA (Answer To Request type A) and SAK (Select Acknowledge).
 //! - NXP AN10833: MIFARE Type Identification Procedure.
-//! - NXP MIFARE Classic 1K / 4K specifications.
+//! - NXP MIFARE Classic 1K / 4K specifications; NFC Forum "MIFARE Application Directory" (MAD) and "Type MIFARE Classic" NDEF mapping.
 //! - NFC Forum Type 2 Tag / Type 4 Tag Operation Specifications.
+//!
+//! Legacy-card inspection (ROT13 email identities, printable-string dumps,
+//! NDEF URI extraction on Classic) was removed on 2026-12-15: Classic cards
+//! are not used for anything at 10BitWorks except the doorbell card, whose
+//! logic lives in `bell.rs`.
 
 #![allow(dead_code)]
 
@@ -112,20 +115,38 @@ pub fn classify(atqa: u16, sak: u8) -> TagKind {
 // MIFARE Classic Frame Builders (Plan D7)
 // ---------------------------------------------------------------------------
 
-/// MIFARE Classic standard default keys (probe order per Plan D7).
-/// Key A probe order: MAD -> NDEF -> Transport.
-/// Key B probe order: MAD -> NDEF -> Transport.
-pub static DEFAULT_KEYS: &[[u8; 6]] = &[
-    [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5], // MAD (MIFARE Application Directory)
-    [0xD3, 0xF7, 0xD3, 0xF7, 0xD3, 0xF7], // NDEF default key
-    [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], // Transport / factory default key
-];
+/// MIFARE Classic has no unauthenticated read: opening a sector always
+/// needs its key. These are the three *public* default keys an unkeyed card
+/// can carry — constants from the NFC Forum / NXP specifications, not
+/// secrets. Which one opens a sector says how the card was formatted:
+/// factory-blank (transport), or NDEF-formatted by a phone (MAD on sector
+/// 0, NDEF key on the NDEF application sectors).
+pub const KEY_MAD: [u8; 6] = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5]; // MIFARE Application Directory
+pub const KEY_NDEF: [u8; 6] = [0xD3, 0xF7, 0xD3, 0xF7, 0xD3, 0xF7]; // NDEF application default
+pub const KEY_FACTORY: [u8; 6] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]; // Transport / factory default
+
+/// The three keys, in the order `bell::DefaultKey` indexes them (MAD,
+/// NDEF, factory). The probe order per sector is `bell::probe_order`.
+pub static DEFAULT_KEYS: &[[u8; 6]] = &[KEY_MAD, KEY_NDEF, KEY_FACTORY];
+
+/// AID of the NDEF application in the MIFARE Application Directory.
+pub const MAD_AID_NDEF: u8 = 0x11;
 
 /// Key type for MIFARE Classic authentication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MifareKeyType {
     KeyA = 0x60,
     KeyB = 0x61,
+}
+
+impl MifareKeyType {
+    /// One-letter label for the scan log.
+    pub const fn label(self) -> &'static str {
+        match self {
+            MifareKeyType::KeyA => "A",
+            MifareKeyType::KeyB => "B",
+        }
+    }
 }
 
 /// Build InDataExchange payload for MIFARE Classic authentication.
@@ -166,79 +187,8 @@ pub fn build_mifare_read_frame(target: u8, block: u8) -> [u8; 3] {
 }
 
 // ---------------------------------------------------------------------------
-// String Extraction, ROT13 Decoding, and NDEF URI Parsing (Plan D7)
+// NDEF TLV (Type 2 Tag / MIFARE Classic NDEF mapping)
 // ---------------------------------------------------------------------------
-
-/// ROT13 in-place decoder for ASCII byte slices.
-///
-/// Preserves case, non-alpha characters (like `@`, `.`, `-`), and digits.
-pub fn rot13_decode(bytes: &mut [u8]) {
-    for b in bytes.iter_mut() {
-        if b.is_ascii_lowercase() {
-            *b = b'a' + (*b - b'a' + 13) % 26;
-        } else if b.is_ascii_uppercase() {
-            *b = b'A' + (*b - b'A' + 13) % 26;
-        }
-    }
-}
-
-/// Extract contiguous printable ASCII strings (>= min_len) from raw sector data.
-///
-/// Printable characters are 0x20 (space) through 0x7E (~).
-/// Returns count of bytes written into `out`.
-pub fn extract_printable_ascii(raw: &[u8], min_len: usize, out: &mut [u8]) -> usize {
-    let mut out_idx = 0;
-    let mut start = None;
-
-    for (i, &b) in raw.iter().enumerate() {
-        let is_printable = (0x20..=0x7E).contains(&b);
-        if is_printable {
-            if start.is_none() {
-                start = Some(i);
-            }
-        } else if let Some(s) = start {
-            let len = i - s;
-            if len >= min_len {
-                if out_idx > 0 && out_idx < out.len() {
-                    out[out_idx] = b' ';
-                    out_idx += 1;
-                }
-                let copy_len = len.min(out.len().saturating_sub(out_idx));
-                out[out_idx..out_idx + copy_len].copy_from_slice(&raw[s..s + copy_len]);
-                out_idx += copy_len;
-            }
-            start = None;
-        }
-    }
-
-    if let Some(s) = start {
-        let len = raw.len() - s;
-        if len >= min_len {
-            if out_idx > 0 && out_idx < out.len() {
-                out[out_idx] = b' ';
-                out_idx += 1;
-            }
-            let copy_len = len.min(out.len().saturating_sub(out_idx));
-            out[out_idx..out_idx + copy_len].copy_from_slice(&raw[s..s + copy_len]);
-            out_idx += copy_len;
-        }
-    }
-
-    out_idx
-}
-
-/// Inspect extracted ASCII string for legacy email/identifier.
-///
-/// Per Plan D7: "printable-strings extraction + ROT13-decode attempt on `@`-containing strings (legacy email cards)".
-/// If `@` is present: performs ROT13 decode on the string and returns the decoded str.
-pub fn inspect_legacy_identity<'a>(text: &'a mut [u8]) -> Option<&'a str> {
-    if text.contains(&b'@') {
-        rot13_decode(text);
-        core::str::from_utf8(text).ok()
-    } else {
-        None
-    }
-}
 
 /// Parse Type 2 / MIFARE NDEF TLV (Type-Length-Value) block to find NDEF Message.
 ///
@@ -352,36 +302,14 @@ mod tests {
     }
 
     #[test]
-    fn test_rot13_decode() {
-        let mut msg = *b"uryyb@10ovgjbexf.bet";
-        rot13_decode(&mut msg);
-        assert_eq!(&msg, b"hello@10bitworks.org");
-
-        // Running again inverts
-        rot13_decode(&mut msg);
-        assert_eq!(&msg, b"uryyb@10ovgjbexf.bet");
-    }
-
-    #[test]
-    fn test_extract_printable_ascii() {
-        let data = [
-            0x00, 0x00, b'U', b's', b'e', b'r', 0x00, 0xFF, b'a', b'd', b'm', b'i', b'n', 0x01,
-        ];
-        let mut out = [0u8; 32];
-        let len = extract_printable_ascii(&data, 4, &mut out);
-        assert_eq!(&out[..len], b"User admin");
-    }
-
-    #[test]
-    fn test_inspect_legacy_identity() {
-        let mut encoded = *b"zrzore@10ovg.jbexf";
-        assert_eq!(
-            inspect_legacy_identity(&mut encoded),
-            Some("member@10bit.works")
-        );
-
-        let mut non_email = *b"just plain text";
-        assert_eq!(inspect_legacy_identity(&mut non_email), None);
+    fn test_default_keys_are_the_public_spec_values() {
+        assert_eq!(DEFAULT_KEYS.len(), 3);
+        assert_eq!(DEFAULT_KEYS[0], KEY_MAD);
+        assert_eq!(DEFAULT_KEYS[1], KEY_NDEF);
+        assert_eq!(DEFAULT_KEYS[2], KEY_FACTORY);
+        assert_eq!(KEY_FACTORY, [0xFF; 6]);
+        assert_eq!(MifareKeyType::KeyA as u8, 0x60);
+        assert_eq!(MifareKeyType::KeyB as u8, 0x61);
     }
 
     #[test]
@@ -403,27 +331,6 @@ mod tests {
         let ndef_long = find_ndef_tlv(&long_data).expect("find long NDEF");
         assert_eq!(ndef_long.len(), 256);
         assert_eq!(ndef_long[0], 0xAA);
-    }
-
-    #[test]
-    fn test_ndef_tlv_and_uri_extraction() {
-        // NDEF URI Record for "https://10bit.works"
-        // TNF=0x01 (Well Known), Type='U' (0x55), Prefix=0x04 (https://), Value="10bit.works"
-        // Record: 0xD1 (MB=1, ME=1, SR=1, TNF=1), TypeLen=1, PayloadLen=12 (1+11), Type='U', Payload=[0x04, b"10bit.works"]
-        let ndef_msg = [
-            0xD1, 0x01, 0x0C, b'U', 0x04, b'1', b'0', b'b', b'i', b't', b'.', b'w', b'o', b'r', b'k', b's'
-        ];
-        let mut tlv_data = [0u8; 32];
-        tlv_data[0] = 0x03; // NDEF TLV
-        tlv_data[1] = ndef_msg.len() as u8;
-        tlv_data[2..2 + ndef_msg.len()].copy_from_slice(&ndef_msg);
-        tlv_data[2 + ndef_msg.len()] = 0xFE; // Terminator
-
-        let extracted_tlv = find_ndef_tlv(&tlv_data).expect("find TLV");
-        assert_eq!(extracted_tlv, &ndef_msg);
-
-        let uri = crate::ntag424::extract_ndef_uri(extracted_tlv).expect("extract URI");
-        assert_eq!(uri, "10bit.works");
     }
 
     #[test]

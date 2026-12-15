@@ -13,14 +13,29 @@
 //! The keyword may be stored either as an NDEF Text record (phone apps:
 //! NFC Tools / TagWriter) or as raw ASCII in a data block (MIFARE Classic
 //! Tool). Both are accepted, case-insensitively and ignoring surrounding
-//! whitespace, on default-key MIFARE Classic (1K/4K) and on
-//! Ultralight/NTAG21x tags. A longer word containing the keyword
+//! whitespace, on MIFARE Classic (1K/4K) carrying the public default keys
+//! and on Ultralight/NTAG21x tags. A longer word containing the keyword
 //! (`DOORBELL`) does not match.
+//!
+//! MIFARE Classic has no unauthenticated read — every sector must first be
+//! opened with its key, whatever is stored in it. The keys tried are the
+//! three public defaults ([`DefaultKey`]); which one opens a sector tells
+//! how the card was formatted, and that decides the order for the next
+//! sector ([`probe_order`]), so the common cases cost no failed attempts:
+//!
+//! | Card | sector 0 | NDEF sector(s) | first attempt |
+//! | :--- | :--- | :--- | :--- |
+//! | written with a phone (NDEF-formatted) | MAD key | NDEF key, found via the MAD | right |
+//! | blank / Classic Tool, factory keys | factory | — | one miss (MAD tried first), then right |
+//!
+//! A failed authentication costs a whole exchange timeout AND leaves the
+//! card deaf until it is re-activated, so the reader re-activates it before
+//! every retry (see `node.rs`).
 //!
 //! Everything here is pure so it is unit-tested on the host; the card I/O
 //! lives in `node.rs`.
 
-use crate::tag_classify::{self, TagKind};
+use crate::tag_classify::{self, MifareKeyType, TagKind};
 
 /// MQTT topic the bell subscribes to (QoS 0 subscriber; the reader
 /// publishes QoS 1).
@@ -44,9 +59,15 @@ pub const COOLDOWN_MS: u32 = 5_000;
 pub const MAX_RING_AGE_MS: u32 = 3_000;
 
 /// Total wall-clock budget for scanning one card (`Instant` milliseconds).
-/// The scan blocks the NFC loop, so it must stay short; a default-key 1K
-/// card completes in well under a second.
-pub const SCAN_BUDGET_MS: u64 = 1_500;
+///
+/// The scan blocks the NFC loop, so it must stay short — but a failed
+/// authentication costs up to a full exchange timeout (500 ms) plus the
+/// re-activation, so the budget has to cover several of them: a factory-key
+/// card misses once with the MAD key before the factory key opens it, and
+/// a card keyed by hand misses on every sector. The common cards (phone
+/// NDEF, factory blank) finish in a few exchanges; the scan stops the moment
+/// the keyword is found.
+pub const SCAN_BUDGET_MS: u64 = 6_000;
 
 /// Does `text` say the keyword? Trims ASCII whitespace, case-insensitive.
 pub fn is_keyword(text: &[u8]) -> bool {
@@ -216,6 +237,116 @@ pub fn sector(kind: TagKind, index: usize) -> Option<Sector> {
 /// Largest `data_blocks * 16` across all sectors: the buffer size a scan
 /// needs (Classic 4K big sectors).
 pub const SECTOR_DATA_MAX: usize = 15 * 16;
+
+/// Most sectors on any Classic card (4K): the size of a visit-order array.
+pub const MAX_SECTORS: usize = 40;
+
+/// Bytes of sector 0 that make up the MIFARE Application Directory: data
+/// block 1 followed by data block 2 (zeroes on a 4K card, whose second MAD
+/// lives in sector 16).
+pub const MAD_BYTES: usize = 32;
+
+/// One of the three public default keys, as an index into
+/// [`tag_classify::DEFAULT_KEYS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultKey {
+    /// MIFARE Application Directory: sector 0 of an NDEF-formatted card.
+    Mad,
+    /// NDEF application: the sectors the MAD lists as NDEF.
+    Ndef,
+    /// Factory-blank transport key.
+    Factory,
+}
+
+impl DefaultKey {
+    pub const fn bytes(self) -> [u8; 6] {
+        tag_classify::DEFAULT_KEYS[self as usize]
+    }
+
+    /// Short name for the scan log.
+    pub const fn name(self) -> &'static str {
+        match self {
+            DefaultKey::Mad => "mad",
+            DefaultKey::Ndef => "ndef",
+            DefaultKey::Factory => "factory",
+        }
+    }
+}
+
+/// One authentication try: a key type with a key.
+pub type Attempt = (MifareKeyType, DefaultKey);
+
+/// Number of attempts in a full probe: 2 key types × 3 keys.
+pub const ATTEMPTS: usize = 6;
+
+/// Where a sector sits on the card. Sets the key order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// Sector 0 — the MAD on an NDEF-formatted card. The MAD key is tried
+    /// first: when it opens, the scan reads the directory and knows exactly
+    /// which key the NDEF sectors take.
+    Directory,
+    /// A sector the MAD lists as the NDEF application: the NDEF key first.
+    Ndef,
+    /// Anything else: factory key first (the blank-card case), then the
+    /// key that opened the previous sector when the caller passes it as
+    /// the hint.
+    Other,
+}
+
+/// Key order for one sector: `hint` first when given, then the order for
+/// `target`. Every (key type, key) pair appears exactly once.
+pub fn probe_order(target: Target, hint: Option<Attempt>) -> [Attempt; ATTEMPTS] {
+    let keys: [DefaultKey; 3] = match target {
+        Target::Directory => [DefaultKey::Mad, DefaultKey::Ndef, DefaultKey::Factory],
+        Target::Ndef => [DefaultKey::Ndef, DefaultKey::Factory, DefaultKey::Mad],
+        Target::Other => [DefaultKey::Factory, DefaultKey::Ndef, DefaultKey::Mad],
+    };
+    let mut out = [(MifareKeyType::KeyA, DefaultKey::Mad); ATTEMPTS];
+    let mut n = 0usize;
+    if let Some(h) = hint {
+        out[n] = h;
+        n += 1;
+    }
+    'fill: for key_type in [MifareKeyType::KeyA, MifareKeyType::KeyB] {
+        for key in keys {
+            let attempt = (key_type, key);
+            if out[..n].contains(&attempt) {
+                continue;
+            }
+            out[n] = attempt;
+            n += 1;
+            if n == ATTEMPTS {
+                break 'fill;
+            }
+        }
+    }
+    out
+}
+
+/// Sectors whose MIFARE Application Directory entry is the NDEF application
+/// (AID [`tag_classify::MAD_AID_NDEF`]), as a bitmask (bit `s` = sector
+/// `s`). `mad` is sector 0's data blocks (block 1, then block 2).
+///
+/// MAD1 layout: block 1 = 2-byte CRC, the info byte, then one AID byte each
+/// for sectors 1..=13; block 2 = the AIDs for sectors 14 and 15. Zero means
+/// "no NDEF application here" (not NDEF-formatted, or the card is 4K and
+/// only its second MAD, in sector 16, lists one — left to the sequential
+/// scan).
+pub fn mad_ndef_sectors(mad: &[u8]) -> u64 {
+    let mut mask = 0u64;
+    for sector in 1u64..=15 {
+        let offset = if sector <= 13 {
+            2 + sector as usize
+        } else {
+            16 + (sector as usize - 14)
+        };
+        if mad.get(offset) == Some(&tag_classify::MAD_AID_NDEF) {
+            mask |= 1 << sector;
+        }
+    }
+    mask
+}
 
 #[cfg(test)]
 mod tests {
@@ -473,5 +604,108 @@ mod tests {
             "the held final note"
         );
         assert_eq!(TOPIC, "bell");
+    }
+
+    use DefaultKey::{Factory, Mad, Ndef};
+    use MifareKeyType::{KeyA, KeyB};
+
+    #[test]
+    fn default_keys_are_the_public_spec_values() {
+        assert_eq!(Mad.bytes(), [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5]);
+        assert_eq!(Ndef.bytes(), [0xD3, 0xF7, 0xD3, 0xF7, 0xD3, 0xF7]);
+        assert_eq!(Factory.bytes(), [0xFF; 6]);
+        assert_eq!(Mad.name(), "mad");
+        assert_eq!(Ndef.name(), "ndef");
+        assert_eq!(Factory.name(), "factory");
+    }
+
+    fn assert_full_probe(order: &[Attempt; ATTEMPTS]) {
+        for (i, attempt) in order.iter().enumerate() {
+            assert!(
+                !order[..i].contains(attempt),
+                "repeated attempt {attempt:?} in {order:?}"
+            );
+        }
+        // Every (key type, key) pair exactly once.
+        for key_type in [KeyA, KeyB] {
+            for key in [Mad, Ndef, Factory] {
+                assert_eq!(
+                    order.iter().filter(|a| **a == (key_type, key)).count(),
+                    1,
+                    "{key_type:?}/{key:?} must appear exactly once in {order:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn probe_order_puts_the_likely_key_first() {
+        // Sector 0 of a phone-formatted card: the MAD key, key A, first try.
+        let dir = probe_order(Target::Directory, None);
+        assert_eq!(dir[0], (KeyA, Mad));
+        assert_eq!(dir[3], (KeyB, Mad), "all of key A before key B");
+        assert_full_probe(&dir);
+
+        // The NDEF sector: NDEF key first.
+        let ndef = probe_order(Target::Ndef, None);
+        assert_eq!(ndef[0], (KeyA, Ndef));
+        assert_full_probe(&ndef);
+
+        // Any other sector on a blank card: factory key first.
+        let other = probe_order(Target::Other, None);
+        assert_eq!(other[0], (KeyA, Factory));
+        assert_full_probe(&other);
+    }
+
+    #[test]
+    fn probe_order_tries_the_hint_first_without_duplicates() {
+        // Factory opened the previous sector: try it first on the next one.
+        let hinted = probe_order(Target::Other, Some((KeyA, Factory)));
+        assert_eq!(hinted[0], (KeyA, Factory));
+        assert_full_probe(&hinted);
+
+        // A hint that is not the natural first choice moves to the front …
+        let moved = probe_order(Target::Other, Some((KeyB, Ndef)));
+        assert_eq!(moved[0], (KeyB, Ndef));
+        assert_full_probe(&moved);
+
+        // … and is never repeated where it would otherwise have come.
+        assert_eq!(moved.iter().filter(|a| **a == (KeyB, Ndef)).count(), 1);
+    }
+
+    /// MAD1 as a phone leaves it on a 1K card: CRC, info byte, one AID per
+    /// sector starting at sector 1, NDEF (`0x11`) where the app went.
+    fn mad(ndef_sectors: &[usize]) -> heapless::Vec<u8, 32> {
+        let mut m = heapless::Vec::new();
+        m.extend_from_slice(&[0x04, 0x11, 0x03]).unwrap(); // CRC, info
+        m.resize(MAD_BYTES, 0x00).unwrap();
+        for &s in ndef_sectors {
+            let offset = if s <= 13 { 2 + s } else { 16 + (s - 14) };
+            m[offset] = tag_classify::MAD_AID_NDEF;
+        }
+        m
+    }
+
+    #[test]
+    fn mad_lists_the_ndef_sectors() {
+        // NFC Tools default: NDEF application in sector 1.
+        assert_eq!(mad_ndef_sectors(&mad(&[1])), 0b0000_0000_0000_0010);
+        // A card with the message continued over sectors 1..=4.
+        assert_eq!(mad_ndef_sectors(&mad(&[1, 2, 3, 4])), 0b0000_0000_0001_1110);
+        // The last three AIDs live in block 2.
+        assert_eq!(mad_ndef_sectors(&mad(&[13])), 1 << 13);
+        assert_eq!(mad_ndef_sectors(&mad(&[14])), 1 << 14);
+        assert_eq!(mad_ndef_sectors(&mad(&[15])), 1 << 15);
+
+        // Nothing listed, factory-formatted, empty or truncated: no NDEF.
+        assert_eq!(mad_ndef_sectors(&mad(&[])), 0);
+        assert_eq!(mad_ndef_sectors(&[0u8; 32]), 0);
+        assert_eq!(mad_ndef_sectors(&[]), 0);
+        // Truncated to CRC + info (no AID bytes yet).
+        assert_eq!(mad_ndef_sectors(&mad(&[1])[..3]), 0);
+        // Only block 1 read: sectors 1..=13 still resolve, 14 and 15 cannot.
+        assert_eq!(mad_ndef_sectors(&mad(&[1, 15])[..16]), 0b10);
+        // Sector 0 is never listed (the MAD itself lives there).
+        assert_eq!(mad_ndef_sectors(&mad(&[1])) & 1, 0);
     }
 }
