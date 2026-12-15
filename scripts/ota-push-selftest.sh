@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Exercise scripts/ota-push.py against scripts/ota-fake-device.py on a real broker
 # (loopback, non-production device id "oc-test-dev"). Run on the broker host.
+# Note: the fake device's hello on keygate/v2/oc-test-dev/hello makes the
+# verifier log one WARN ("unknown device") per confirmed case.
 set -u
 cd "$(dirname "$0")/.."
 D=oc-test-dev
