@@ -20,7 +20,6 @@ compile_error!(
 pub mod ntag424;
 pub mod diag;
 pub mod cmd;
-pub mod auth_msg;
 pub mod bell;
 pub mod reader_supervisor;
 pub mod piezo;
@@ -85,10 +84,8 @@ pub(crate) mod test_util {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ntag424::{parse_sun_url, SunParams};
-    use auth_msg::build_auth_json;
+    use ntag424::{parse_sun_url};
     use cmd::parse_cmd;
-    use heapless::String;
 
     // SUN goldens pinned by T1 from the pylibsdm reference oracle
     // (access-control-verifier/scripts/sun_golden.py, master
@@ -153,23 +150,6 @@ mod tests {
         let url = "https://access.10bit.works/k?uid=04112233445566&c=000008&cmac=505C41A335A9B7DEF29D5959936FE7FE";
         let res = parse_sun_url(url);
         assert_eq!(res, Err(ntag424::ParseError::InvalidLength));
-    }
-
-    #[test]
-    fn test_build_auth_json_exact_fields() {
-        let sun = SunParams {
-            uid: [0x04, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
-            counter: 8,
-            cmac: [0x8A, 0x4E, 0x1B, 0x1A, 0x46, 0x97, 0x9F, 0x04],
-            counter_mirror: *b"000008",
-        };
-        let mut buf = String::<256>::new();
-        build_auth_json("keygate-test", &sun, &mut buf).unwrap();
-
-        assert_eq!(
-            buf.as_str(),
-            r#"{"reader":"keygate-test","uid":"04112233445566","counter":8,"cmac":"8a4e1b1a46979f04"}"#
-        );
     }
 
     #[test]

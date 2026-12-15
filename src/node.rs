@@ -20,7 +20,7 @@ use minimq::{
 use pn532::Pn532;
 
 use crate::{
-    auth_msg, bell, cmd, config,
+    bell, cmd, config,
     conn_alarm::{self, Chirp, ConnAlarm, CONTINUOUS_BROKER_DOWN_SECS, LAST_ONLINE_MS},
     exchange::{self, AckPayload, SyncAssembler},
     keygate_store::{KeygateStore, PacedFlashAdapter},
@@ -36,10 +36,6 @@ use crate::ota;
 use crate::piezo::{self, BeepEvent};
 use crate::piezo::PIEZO_CHANNEL as PZ;
 use crate::mqtt_error::{self, DenyRateLimiter, SessionAction};
-
-/// Outbound authentication requests from the independent NFC reader to MQTT.
-/// Capacity 8 buffers taps during brief network disconnects or broker retries.
-pub static AUTH_OUTBOUND: Channel<CriticalSectionRawMutex, heapless::String<256>, 8> = Channel::new();
 
 /// Outbound provisioning claim requests from NFC to MQTT.
 pub static PROV_CLAIM_OUTBOUND: Channel<CriticalSectionRawMutex, heapless::String<128>, 2> = Channel::new();
@@ -669,14 +665,17 @@ async fn nfc_runner<I: pn532::Interface>(
                                 blog!("tap local={}/{}", local_decision.decision.as_str(), local_decision.reason);
 
                                 // 4. D4 Consult-First Tap Flow
-                                // If uncommissioned => skip v2 consult, legacy passthrough unchanged (D3).
+                                // An uncommissioned reader cannot verify
+                                // CMACs and has no roster, so there is no
+                                // authentic decision to publish: deny and
+                                // let the operator commission it. (The v1
+                                // legacy-auth fallback that used to live
+                                // here died with the v1 endpoint on
+                                // 2026-11-17.)
                                 if is_uncommissioned {
-                                    blog!("uncommissioned reader: falling back to legacy auth");
-                                    let mut payload = heapless::String::<256>::new();
-                                    if auth_msg::build_auth_json(config::DEVICE_ID, &sun, &mut payload).is_ok() {
-                                        let _ = AUTH_OUTBOUND.try_send(payload);
-                                        let _ = PZ.try_send(BeepEvent::AuthSent);
-                                    }
+                                    blog!("uncommissioned reader: deny");
+                                    let _ = PZ.try_send(BeepEvent::Denied);
+                                    status_led::set_state(status_led::LedState::DeniedOrOffline);
                                 } else {
                                     // Prepare tap_id: <device_id>:<seq-decimal>
                                     let mut tap_id_str = heapless::String::<32>::new();
@@ -711,15 +710,6 @@ async fn nfc_runner<I: pn532::Interface>(
                                         &mut v2_consult_buf,
                                     ).is_ok() {
                                         let _ = V2_TAP_OUTBOUND.try_send(v2_consult_buf);
-                                    }
-
-                                    // Also publish legacy auth in shadow mode for verifier shadow actuation
-                                    if !is_authoritative {
-                                        let mut legacy_payload = heapless::String::<256>::new();
-                                        if auth_msg::build_auth_json(config::DEVICE_ID, &sun, &mut legacy_payload).is_ok() {
-                                            let _ = AUTH_OUTBOUND.try_send(legacy_payload);
-                                            let _ = PZ.try_send(BeepEvent::AuthSent);
-                                        }
                                     }
 
                                     // Wait bounded <= 500 ms for correlated ack
@@ -1393,7 +1383,6 @@ async fn mqtt_runner(
     let mqtt_rx_buf = MQTT_RX.init([0u8; 1024]);
     let mqtt_tx_buf = MQTT_TX.init([0u8; 1024]);
 
-    let mut auth_topic = heapless::String::<96>::new();
     let mut cmd_topic = heapless::String::<96>::new();
     let mut log_topic = heapless::String::<96>::new();
     let mut presence_topic = heapless::String::<96>::new();
@@ -1413,7 +1402,6 @@ async fn mqtt_runner(
     let mut v2_sync_topic = heapless::String::<96>::new();
     let mut v2_commission_topic = heapless::String::<96>::new();
 
-    let _ = write!(&mut auth_topic, "access/{}/auth", config::DEVICE_ID);
     let _ = write!(&mut cmd_topic, "access/{}/cmd", config::DEVICE_ID);
     let _ = write!(&mut presence_topic, "access/{}/presence", config::DEVICE_ID);
     let _ = write!(&mut log_topic, "access/{}/log", config::DEVICE_ID);
@@ -1971,29 +1959,6 @@ async fn mqtt_runner(
                             }
                             Err(_) => {
                                 blog!("[mqtt] log publish timeout (5s)");
-                                pub_err = true;
-                                break;
-                            }
-                        }
-                    }
-                    if pub_err {
-                        break;
-                    }
-
-                    // 2. Drain and publish any pending auth requests.
-                    while let Ok(auth_payload) = AUTH_OUTBOUND.try_receive() {
-                        let pkt = Publication::new(auth_topic.as_str(), auth_payload.as_str());
-                        match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
-                            Ok(Ok(_)) => {}
-                            Ok(Err(e)) => {
-                                if mqtt_error::handle_publish_error(&e, auth_topic.as_str(), &mut deny_limiter, uptime_ms()) == SessionAction::Teardown {
-                                    blog!("[mqtt] auth publish error: {:?}", e);
-                                    pub_err = true;
-                                    break;
-                                }
-                            }
-                            Err(_) => {
-                                blog!("[mqtt] auth publish timeout (5s)");
                                 pub_err = true;
                                 break;
                             }

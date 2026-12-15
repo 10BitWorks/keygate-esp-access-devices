@@ -1,0 +1,171 @@
+   Compiling keygate-esp-access-devices v0.1.0 (/home/adroit/Projects/10BitWorks/keygate-esp-access-devices)
+warning: unreachable pattern
+  --> src/diag.rs:60:13
+   |
+56 |             Err(TrySendError::Full(_)) => {
+   |             -------------------------- matches all the relevant values
+...
+60 |             Err(_) => {}
+   |             ^^^^^^ no value can reach this
+   |
+   = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+  --> src/provision/crypto.rs:32:13
+   |
+32 |         let mut block = GenericArray::from_mut_slice(chunk);
+   |             ----^^^^^
+   |             |
+   |             help: remove this `mut`
+   |
+   = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+  --> src/provision/crypto.rs:45:13
+   |
+45 |         let mut block = GenericArray::from_mut_slice(chunk);
+   |             ----^^^^^
+   |             |
+   |             help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/provision/crypto.rs:57:9
+   |
+57 |     let mut b = GenericArray::from_mut_slice(block);
+   |         ----^
+   |         |
+   |         help: remove this `mut`
+
+warning: function `pop` is never used
+  --> src/diag.rs:65:12
+   |
+65 |     pub fn pop() -> Option<heapless::String<LOG_LINE_MAX>> {
+   |            ^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `RECONNECT_TICKS` is never used
+   --> src/piezo.rs:312:7
+    |
+312 | const RECONNECT_TICKS: u32 = 15;
+    |       ^^^^^^^^^^^^^^^
+
+warning: function `play_pattern_seamless` is never used
+   --> src/piezo.rs:450:14
+    |
+450 |     async fn play_pattern_seamless<T: ToneDriver>(tone: &mut T, pattern: &[Tone]) {
+    |              ^^^^^^^^^^^^^^^^^^^^^
+
+warning: `keygate-esp-access-devices` (lib) generated 7 warnings (run `cargo fix --lib -p keygate-esp-access-devices` to apply 3 suggestions)
+warning: unused import: `blog`
+  --> src/node.rs:24:15
+   |
+24 |     auth_msg, blog, cmd, config,
+   |               ^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `sam_timeout_ms`
+   --> src/nfc.rs:311:5
+    |
+311 |     sam_timeout_ms: u32,
+    |     ^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_sam_timeout_ms`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> src/node.rs:388:9
+    |
+388 |     let mut rng = esp_hal::rng::Rng::new();
+    |         ----^^^
+    |         |
+    |         help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+   --> src/board.rs:635:20
+    |
+635 |     let ledc_reg = unsafe { &*esp_hal::peripherals::LEDC::regs() };
+    |                    ^^^^^^ unnecessary `unsafe` block
+    |
+    = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+  --> src/provision/crypto.rs:32:13
+   |
+32 |         let mut block = GenericArray::from_mut_slice(chunk);
+   |             ----^^^^^
+   |             |
+   |             help: remove this `mut`
+
+warning: constant `MQTT_USER` is never used
+  --> src/config.rs:18:11
+   |
+18 | pub const MQTT_USER: &str = match option_env!("MQTT_USER") {
+   |           ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: method `tag_type` is never used
+  --> src/nfc.rs:39:12
+   |
+32 | impl TagInfo {
+   | ------------ method in this implementation
+...
+39 |     pub fn tag_type(&self) -> &'static str {
+   |            ^^^^^^^^
+
+warning: constant `PRESENCE_REFRESH_MS` is never used
+  --> src/ota_probation.rs:62:11
+   |
+62 | pub const PRESENCE_REFRESH_MS: u64 = 60_000;
+   |           ^^^^^^^^^^^^^^^^^^^
+
+warning: method `on_tick` is never used
+   --> src/provision_flow.rs:252:12
+    |
+152 | impl ProvMachine {
+    | ---------------- method in this implementation
+...
+252 |     pub fn on_tick(&mut self, now_ms: u64) -> ProvAction {
+    |            ^^^^^^^
+
+warning: constant `ERR_THRESHOLD` is never used
+ --> src/reader_supervisor.rs:9:11
+  |
+9 | pub const ERR_THRESHOLD: u32 = 8;
+  |           ^^^^^^^^^^^^^
+
+warning: constant `COOLDOWN_MS` is never used
+  --> src/reader_supervisor.rs:12:11
+   |
+12 | pub const COOLDOWN_MS: u64 = 5_000;
+   |           ^^^^^^^^^^^
+
+warning: enum `Action` is never used
+  --> src/reader_supervisor.rs:16:10
+   |
+16 | pub enum Action {
+   |          ^^^^^^
+
+warning: struct `ResetPolicy` is never constructed
+  --> src/reader_supervisor.rs:25:12
+   |
+25 | pub struct ResetPolicy {
+   |            ^^^^^^^^^^^
+
+warning: associated items `new` and `observe` are never used
+  --> src/reader_supervisor.rs:32:12
+   |
+30 | impl ResetPolicy {
+   | ---------------- associated items in this implementation
+31 |     /// Create a new reset policy instance.
+32 |     pub fn new() -> Self {
+   |            ^^^
+...
+40 |     pub fn observe(&mut self, was_err: bool, now_ms: u64) -> Action {
+   |            ^^^^^^^
+
+warning: `keygate-esp-access-devices` (bin "keygate-esp-access-devices") generated 19 warnings (5 duplicates) (run `cargo fix --bin "keygate-esp-access-devices" -p keygate-esp-access-devices` to apply 4 suggestions)
+    Finished `release` profile [optimized + debuginfo] target(s) in 10.74s

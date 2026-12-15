@@ -1,0 +1,2 @@
+   text	   data	    bss	    dec	    hex	filename
+ 749967	  17460	 179144	 946571	  e718b	target/xtensa-esp32-none-elf/release/keygate-esp-access-devices
