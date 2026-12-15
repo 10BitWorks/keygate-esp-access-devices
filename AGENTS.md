@@ -112,3 +112,5 @@ regression signal, not noise:
   connect took the session over (reconnect churn). `tcp_closed` = real link
   loss. Trace lives at `/var/log/emqx/trace_keygate1.log` on 10.7.1.106
   (`emqx ctl trace list`).
+- **OTA pushes are confirmed by `keygate/v2/{id}/hello` `git_sha`**, never by the `fw git:` boot banner: the reconnect flush is the last 12 ring lines and the banner is outside it (2026-12-15: the front door was flashed three times because `ota-push.py` waited for a banner that never reached MQTT; every blind retry erases the other OTA slot, i.e. the rollback image, and reboots the door). Name images `<device>-<sha>.bin` so the script knows the expected sha; `scripts/ota-push-selftest.sh` covers the script against `scripts/ota-fake-device.py`.
+- **An aborted OTA stream self-heals**: with no chunks for `RX_TIMEOUT_MS` the device logs `ota: RX timeout — aborting` and resumes heartbeat-gated work (probation confirm, presence refresh, outbox flush). While a transfer is active those are paused — a device left mid-transfer after a probation-pending boot cannot confirm until the transfer ends.

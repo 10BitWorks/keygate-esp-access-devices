@@ -283,6 +283,33 @@ scripts/ota-push.py <image.bin> keygate1 10.7.1.106 --prod
 scripts/ota-push.py <image.bin> keygate-frontdoor 10.7.1.106 --prod
 ```
 
+**How a push is confirmed (2026-12-15):** an attempt succeeds when a
+`keygate/v2/{id}/hello` published *after* `ota/end` reports the pushed
+build's `git_sha` — taken from `--sha`, or from a `<device>-<sha>.bin`
+filename. Name images that way (`keygate-frontdoor-4917430.bin`). The
+`fw git:` boot banner on `access/{id}/log` is still accepted if seen, but
+do not rely on it: the reconnect flush carries only the last 12 ring lines
+and the banner has fallen outside them. The 2026-12-15 front-door push was
+confirmed three times over by hellos the script never looked at, so it
+"retried" at slower paces — each retry re-flashes the other OTA slot and
+reboots the door, and leaves no rollback image. Now:
+
+- `ota: verify FAILED` on the log topic → the device kept its build; retry
+  at the next pace (and wait for that attempt's own erase-complete).
+- A hello with a *different* sha after `ota/end` → the device came back on
+  another build; stop with exit code 4, never retry.
+- Output is line-buffered, so a killed run keeps its log.
+
+Regression-test the script without hardware (needs a broker; run where the
+fake device may publish on `access/<id>/ota/*`, i.e. the broker host):
+
+```bash
+scripts/ota-push-selftest.sh     # fake node "oc-test-dev", 11 checks
+```
+
+`scripts/ota-fake-device.py` is the device side of that test and refuses to
+emulate a production id.
+
 ### One-Time Xtensa Toolchain Bootstrap
 
 Classic ESP32 uses the Xtensa architecture (`xtensa-esp32-none-elf`), which requires the Espressif `esp` Rust fork installed via `espup`. To bootstrap the Xtensa toolchain for the container:
