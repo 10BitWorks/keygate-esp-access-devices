@@ -1,21 +1,28 @@
-//! Doorbell card: a plain, non-DNA card whose text says `BELL` rings the
-//! shop doorbell.
+//! Doorbell card: a plain, non-DNA card whose text rings the shop doorbell
+//! with a pattern of its own (or the house pattern with the keyword).
 //!
 //! The front-door reader is already on the broker, so it publishes the ring
 //! itself — no verifier round-trip, and the bell works whatever the verifier
 //! or Authentik are doing. The bell (github.com/10BitWorks/BELL, ESP8266 +
 //! PubSubClient) subscribes to [`TOPIC`] and plays a CSV of milliseconds as
-//! ring, pause, ring, pause …; [`SHAVE_AND_A_HAIRCUT`] is the sequence from
-//! that repo's `notes.txt`.
+//! ring, pause, ring, pause …; [`SHAVE_AND_A_HAIRCUT`] is the house pattern.
 //!
 //! # Card side
 //!
-//! The keyword may be stored either as an NDEF Text record (phone apps:
-//! NFC Tools / TagWriter) or as raw ASCII in a data block (MIFARE Classic
-//! Tool). Both are accepted, case-insensitively and ignoring surrounding
-//! whitespace, on MIFARE Classic (1K/4K) carrying the public default keys
-//! and on Ultralight/NTAG21x tags. A longer word containing the keyword
-//! (`DOORBELL`) does not match.
+//! The text may be stored either as an NDEF Text record (phone apps: NFC
+//! Tools / TagWriter) or as raw ASCII in a data block (MIFARE Classic Tool).
+//! Both are accepted on MIFARE Classic (1K/4K) carrying the public default
+//! keys and on Ultralight/NTAG21x tags:
+//!
+//! - the keyword `BELL` (any case) → the house pattern;
+//! - a pattern: comma-separated durations in milliseconds, e.g.
+//!   `200,100,100,100,100,100,200,100,100,400,200,100,200` (even index
+//!   rings, odd pauses). Valid means 1..=[`MAX_PATTERN_TOKENS`] positive
+//!   tokens of at most [`MAX_TOKEN_MS`] ms each, the whole sequence at most
+//!   [`MAX_PATTERN_TOTAL_MS`] ms ([`pattern_from_text`] is the judge).
+//!   The canonical CSV (no spaces, no leading zeros) is what gets published.
+//!
+//! A longer word containing the keyword (`DOORBELL`) is neither.
 //!
 //! MIFARE Classic has no unauthenticated read — every sector must first be
 //! opened with its key, whatever is stored in it. The keys tried are the
@@ -36,6 +43,7 @@
 //! lives in `node.rs`.
 
 use crate::tag_classify::{self, MifareKeyType, TagKind};
+use core::fmt::Write as _;
 
 /// MQTT topic the bell subscribes to (QoS 0 subscriber; the reader
 /// publishes QoS 1).
@@ -44,10 +52,14 @@ pub const TOPIC: &str = "bell";
 /// Text a card must hold to ring the doorbell (matched case-insensitively).
 pub const KEYWORD: &[u8] = b"BELL";
 
-/// "Shave and a haircut — two bits", in the bell firmware's CSV contract:
-/// milliseconds alternating ring, pause, ring, pause …
-/// (10BitWorks/BELL `notes.txt`, "Arduino tone shave and a haircut").
-pub const SHAVE_AND_A_HAIRCUT: &str = "200,250,100,150,100,150,200,500,200,300,250,350,400,500";
+/// The house doorbell rhythm, in the bell firmware's CSV contract:
+/// milliseconds alternating ring, pause, ring, pause … (even index = ring,
+/// odd = pause — BELL `update_my_mqtt`). The list has an odd number of
+/// tokens and ends on a ring: when the list is exhausted the bell resets
+/// its index to 0 (even → relay low), so the final ring is released
+/// cleanly. Owner-provided 2026-12-15 (replaces the 14-token melody from
+/// the BELL repo's notes.txt, which rang wrong on the real bell).
+pub const SHAVE_AND_A_HAIRCUT: &str = "200,100,100,100,100,100,200,100,100,400,200,100,200";
 
 /// Minimum spacing between two rings from the same reader. A tap is already
 /// debounced to one event per physical tap; this absorbs RF flicker and a
@@ -69,6 +81,15 @@ pub const MAX_RING_AGE_MS: u32 = 3_000;
 /// the keyword is found.
 pub const SCAN_BUDGET_MS: u64 = 6_000;
 
+/// Longest canonical pattern accepted (bytes of the CSV published to the bell).
+pub const MAX_PATTERN_LEN: usize = 95;
+/// Most tokens (ring/pause entries) a card pattern may have.
+pub const MAX_PATTERN_TOKENS: usize = 32;
+/// Longest single ring or pause in a card pattern, ms.
+pub const MAX_TOKEN_MS: u32 = 5_000;
+/// Longest whole card pattern, ms (sum of all tokens).
+pub const MAX_PATTERN_TOTAL_MS: u32 = 20_000;
+
 /// Does `text` say the keyword? Trims ASCII whitespace, case-insensitive.
 pub fn is_keyword(text: &[u8]) -> bool {
     let text = trim_ascii(text);
@@ -89,9 +110,69 @@ fn is_printable(b: u8) -> bool {
     (0x20..=0x7E).contains(&b)
 }
 
-/// Raw-storage form: some whole printable run in `data` (block padding is
-/// non-printable) is the keyword.
-pub fn raw_has_keyword(data: &[u8]) -> bool {
+/// The ring a piece of card text asks for, written canonically into `out`
+/// (the CSV published to the bell):
+///
+/// - the keyword `BELL` (any case, surrounding whitespace ignored) →
+///   [`SHAVE_AND_A_HAIRCUT`], the house pattern;
+/// - a pattern: comma-separated durations in milliseconds with optional
+///   spaces around tokens, 1..=[`MAX_PATTERN_TOKENS`] positive tokens of at
+///   most [`MAX_TOKEN_MS`] each, the whole sequence at most
+///   [`MAX_PATTERN_TOTAL_MS`]. Even index rings, odd pauses — the bell's
+///   contract. Leading zeros are dropped ("0200" → "200").
+pub fn pattern_from_text(text: &[u8], out: &mut heapless::String<MAX_PATTERN_LEN>) -> bool {
+    let text = trim_ascii(text);
+    if is_keyword(text) {
+        out.clear();
+        return out.push_str(SHAVE_AND_A_HAIRCUT).is_ok();
+    }
+    parse_pattern(text, out)
+}
+
+fn parse_pattern(text: &[u8], out: &mut heapless::String<MAX_PATTERN_LEN>) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let mut buf = heapless::String::<MAX_PATTERN_LEN>::new();
+    let mut tokens = 0usize;
+    let mut total = 0u32;
+    for part in text.split(|&b| b == b',') {
+        let token = trim_ascii(part);
+        if token.is_empty() || token.len() > 9 || !token.iter().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let mut value = 0u32;
+        for &b in token {
+            value = value * 10 + u32::from(b - b'0');
+        }
+        if value == 0 || value > MAX_TOKEN_MS {
+            return false;
+        }
+        tokens += 1;
+        if tokens > MAX_PATTERN_TOKENS {
+            return false;
+        }
+        total = match total.checked_add(value) {
+            Some(t) if t <= MAX_PATTERN_TOTAL_MS => t,
+            _ => return false,
+        };
+        if tokens > 1 && buf.push(',').is_err() {
+            return false;
+        }
+        if write!(&mut buf, "{}", value).is_err() {
+            return false;
+        }
+    }
+    if tokens == 0 {
+        return false;
+    }
+    out.clear();
+    out.push_str(&buf).is_ok()
+}
+
+/// Raw-storage form: the first whole printable run in `data` (block padding
+/// is non-printable) that is the keyword or a valid pattern.
+pub fn pattern_from_raw(data: &[u8], out: &mut heapless::String<MAX_PATTERN_LEN>) -> bool {
     let mut start = None;
     for i in 0..=data.len() {
         let printable = i < data.len() && is_printable(data[i]);
@@ -100,7 +181,7 @@ pub fn raw_has_keyword(data: &[u8]) -> bool {
                 start = Some(i);
             }
         } else if let Some(s) = start.take() {
-            if is_keyword(&data[s..i]) {
+            if pattern_from_text(&data[s..i], out) {
                 return true;
             }
         }
@@ -108,10 +189,10 @@ pub fn raw_has_keyword(data: &[u8]) -> bool {
     false
 }
 
-/// NDEF form: any Text record (`RTD-Text`, well-known type `T`) in the
-/// message holds the keyword. Walks every record; chunked records and
-/// UTF-16 text are skipped rather than misread.
-pub fn ndef_has_keyword(ndef: &[u8]) -> bool {
+/// NDEF form: the first Text record (`RTD-Text`, well-known type `T`),
+/// UTF-8 only, whose text is the keyword or a valid pattern. Walks every
+/// record; chunked records and UTF-16 text are skipped rather than misread.
+pub fn pattern_from_ndef(ndef: &[u8], out: &mut heapless::String<MAX_PATTERN_LEN>) -> bool {
     let mut i = 0usize;
     while i < ndef.len() {
         let header = ndef[i];
@@ -165,7 +246,7 @@ pub fn ndef_has_keyword(ndef: &[u8]) -> bool {
                 if status & 0x80 == 0 {
                     let text_start = 1 + (status & 0x3F) as usize;
                     if let Some(text) = payload.get(text_start..) {
-                        if is_keyword(text) {
+                        if pattern_from_text(text, out) {
                             return true;
                         }
                     }
@@ -181,11 +262,73 @@ pub fn ndef_has_keyword(ndef: &[u8]) -> bool {
     false
 }
 
-/// Either form: raw keyword anywhere in `data`, or an NDEF message TLV
-/// (`0x03 len …`, as laid out from the first data block of a sector / page
-/// 4 of a Type 2 tag) holding it.
-pub fn data_has_keyword(data: &[u8]) -> bool {
-    raw_has_keyword(data) || tag_classify::find_ndef_tlv(data).is_some_and(ndef_has_keyword)
+/// Where the NDEF message TLV sits in a (possibly incomplete) data area.
+///
+/// `data` is the data area of an NDEF sector (or several, concatenated):
+/// NULL TLVs are skipped, the first `0x03` message TLV decides the result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NdefTlv {
+    /// A complete NDEF message: `len` bytes at `start`.
+    Complete { start: usize, len: usize },
+    /// The `0x03` TLV header is there but the message runs past `data`.
+    /// (An NDEF message on MIFARE Classic may continue in the next sector.)
+    Incomplete,
+    /// No NDEF message TLV (terminator, another TLV, or nothing).
+    None,
+}
+
+/// Locate the NDEF message TLV in `data` (see [`NdefTlv`]).
+pub fn ndef_tlv(data: &[u8]) -> NdefTlv {
+    let mut i = 0usize;
+    while i < data.len() {
+        match data[i] {
+            0x00 => i += 1,
+            0xFE => return NdefTlv::None,
+            0x03 => {
+                if i + 1 >= data.len() {
+                    return NdefTlv::Incomplete;
+                }
+                let (start, len) = if data[i + 1] == 0xFF {
+                    if i + 3 >= data.len() {
+                        return NdefTlv::Incomplete;
+                    }
+                    (
+                        i + 4,
+                        ((data[i + 2] as usize) << 8) | (data[i + 3] as usize),
+                    )
+                } else {
+                    (i + 2, data[i + 1] as usize)
+                };
+                return match start.checked_add(len) {
+                    Some(end) if end <= data.len() => NdefTlv::Complete { start, len },
+                    _ => NdefTlv::Incomplete,
+                };
+            }
+            _ => {
+                // Another TLV: skip its length + payload.
+                if i + 1 >= data.len() {
+                    return NdefTlv::Incomplete;
+                }
+                i = match i.checked_add(2 + data[i + 1] as usize) {
+                    Some(next) => next,
+                    None => return NdefTlv::None,
+                };
+            }
+        }
+    }
+    NdefTlv::None
+}
+
+/// Either form: a keyword or pattern anywhere in `data` as raw text, or an
+/// NDEF message TLV holding a Text record with one.
+pub fn pattern_from_data(data: &[u8], out: &mut heapless::String<MAX_PATTERN_LEN>) -> bool {
+    if pattern_from_raw(data, out) {
+        return true;
+    }
+    match ndef_tlv(data) {
+        NdefTlv::Complete { start, len } => pattern_from_ndef(&data[start..start + len], out),
+        _ => false,
+    }
 }
 
 /// Block layout of one MIFARE Classic sector.
@@ -238,13 +381,16 @@ pub fn sector(kind: TagKind, index: usize) -> Option<Sector> {
 /// needs (Classic 4K big sectors).
 pub const SECTOR_DATA_MAX: usize = 15 * 16;
 
+/// Bytes of sector 0 logged when it opens with the MAD key (diagnostic).
+pub const MAD_BYTES: usize = 32;
+
+/// Largest NDEF message assembled across Classic sectors (5 × 48 bytes) or
+/// Ultralight pages. A card pattern of up to [`MAX_PATTERN_LEN`] bytes plus
+/// record/TLV overhead fits comfortably.
+pub const MAX_NDEF_LEN: usize = 240;
+
 /// Most sectors on any Classic card (4K): the size of a visit-order array.
 pub const MAX_SECTORS: usize = 40;
-
-/// Bytes of sector 0 that make up the MIFARE Application Directory: data
-/// block 1 followed by data block 2 (zeroes on a 4K card, whose second MAD
-/// lives in sector 16).
-pub const MAD_BYTES: usize = 32;
 
 /// One of the three public default keys, as an index into
 /// [`tag_classify::DEFAULT_KEYS`].
@@ -324,45 +470,6 @@ pub fn probe_order(target: Target, hint: Option<Attempt>) -> [Attempt; ATTEMPTS]
     out
 }
 
-/// Sectors whose MIFARE Application Directory entry is the NDEF application
-/// (AID [`tag_classify::MAD_AID_NDEF`]), as a bitmask (bit `s` = sector
-/// `s`). `mad` is sector 0's data blocks (block 1, then block 2).
-///
-/// MAD1 layout: block 1 = 2-byte CRC, the info byte, then one AID byte each
-/// for sectors 1..=13; block 2 = the AIDs for sectors 14 and 15. Zero means
-/// "no NDEF application here" (not NDEF-formatted, or the card is 4K and
-/// only its second MAD, in sector 16, lists one — left to the sequential
-/// scan).
-pub fn mad_ndef_sectors(mad: &[u8]) -> u64 {
-    let mut mask = 0u64;
-    for sector in 1u64..=15 {
-        let offset = if sector <= 13 {
-            2 + sector as usize
-        } else {
-            16 + (sector as usize - 14)
-        };
-        if mad.get(offset) == Some(&tag_classify::MAD_AID_NDEF) {
-            mask |= 1 << sector;
-        }
-    }
-    mask
-}
-
-/// Sectors to treat as the NDEF application once sector 0 has opened with
-/// the MAD key: the MAD's own list ([`mad_ndef_sectors`]) **plus sector 1,
-/// unconditionally**. Every NDEF-on-Classic formatter (Android, NXP
-/// TagWriter, NFC Tools) starts the NDEF message in sector 1, right after
-/// the directory — and not every formatter writes an AID byte the table
-/// above knows, so the directory alone must not decide this.
-pub fn ndef_sectors(mad: &[u8]) -> u64 {
-    mad_ndef_sectors(mad) | (1 << 1)
-}
-
-/// Bit `s` set in a sector mask from [`mad_ndef_sectors`] / [`ndef_sectors`].
-pub fn mask_has(mask: u64, sector: usize) -> bool {
-    sector < 64 && mask & (1u64 << sector) != 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,24 +498,146 @@ mod tests {
         v
     }
 
+    fn pattern_from_text_of(text: &str) -> Option<heapless::String<MAX_PATTERN_LEN>> {
+        let mut out = heapless::String::new();
+        if pattern_from_text(text.as_bytes(), &mut out) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn pattern_of_ndef(ndef: &[u8]) -> Option<heapless::String<MAX_PATTERN_LEN>> {
+        let mut out = heapless::String::new();
+        if pattern_from_ndef(ndef, &mut out) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn pattern_of_raw(data: &[u8]) -> Option<heapless::String<MAX_PATTERN_LEN>> {
+        let mut out = heapless::String::new();
+        if pattern_from_raw(data, &mut out) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn pattern_of_data(data: &[u8]) -> Option<heapless::String<MAX_PATTERN_LEN>> {
+        let mut out = heapless::String::new();
+        if pattern_from_data(data, &mut out) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
     #[test]
-    fn keyword_is_case_insensitive_and_trimmed() {
-        assert!(is_keyword(b"BELL"));
-        assert!(is_keyword(b"bell"));
-        assert!(is_keyword(b"  Bell \t"));
-        assert!(!is_keyword(b"BEL"));
-        assert!(!is_keyword(b"BELLS"));
-        assert!(!is_keyword(b"DOORBELL"));
-        assert!(!is_keyword(b"BELL RING"));
-        assert!(!is_keyword(b""));
+    fn text_is_the_keyword_or_a_valid_pattern() {
+        // Keyword → the house pattern, case-insensitive, trimmed.
+        for text in ["BELL", "bell", "  Bell \t"] {
+            assert_eq!(
+                pattern_from_text_of(text).unwrap().as_str(),
+                SHAVE_AND_A_HAIRCUT,
+                "{text:?}"
+            );
+        }
+        // Not the keyword and not a pattern.
+        for text in [
+            "",
+            "BEL",
+            "BELLS",
+            "DOORBELL",
+            "BELL RING",
+            "abc",
+            "200,,100",
+            ",200",
+            "200,",
+            "0",
+            "200,0",
+            "200, 100, x",
+            "-5,100",
+            "200.5,100",
+        ] {
+            assert!(
+                pattern_from_text_of(text).is_none(),
+                "{text:?} must not ring"
+            );
+        }
+    }
+
+    #[test]
+    fn patterns_are_canonicalised() {
+        let cases = [
+            ("200,100", "200,100"),
+            (" 200 , 100 ", "200,100"),
+            ("0200,0100", "200,100"),
+            ("500", "500"),
+            (
+                "200,100,100,100,100,100,200,100,100,400,200,100,200",
+                SHAVE_AND_A_HAIRCUT,
+            ),
+        ];
+        for (input, want) in cases {
+            assert_eq!(
+                pattern_from_text_of(input).unwrap().as_str(),
+                want,
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pattern_limits() {
+        assert!(
+            pattern_from_text_of("5000").is_some(),
+            "MAX_TOKEN_MS boundary"
+        );
+        assert!(pattern_from_text_of("5001").is_none(), "token too long");
+        // Whole pattern capped at 20 s.
+        assert!(pattern_from_text_of("5000,5000,5000,5000").is_some());
+        assert!(pattern_from_text_of("5000,5000,5000,5000,1").is_none());
+        // Token count capped at 32 (33 one-ms tokens = 33 ms would otherwise
+        // pass every other limit).
+        let mut thirty_two = heapless::String::<MAX_PATTERN_LEN>::new();
+        let mut thirty_three = heapless::String::<MAX_PATTERN_LEN>::new();
+        for _ in 0..32 {
+            let _ = thirty_two.push_str("1,");
+        }
+        thirty_two.pop();
+        let _ = thirty_three.push_str(thirty_two.as_str());
+        let _ = thirty_three.push_str(",1");
+        assert_eq!(thirty_two.matches(',').count() + 1, 32);
+        assert_eq!(thirty_three.matches(',').count() + 1, 33);
+        assert!(pattern_from_text_of(thirty_two.as_str()).is_some());
+        assert!(pattern_from_text_of(thirty_three.as_str()).is_none());
     }
 
     #[test]
     fn ndef_text_record_is_recognised() {
-        assert!(ndef_has_keyword(&text_record("BELL", "en")));
-        assert!(ndef_has_keyword(&text_record(" bell ", "en-US")));
-        assert!(!ndef_has_keyword(&text_record("Doorbell", "en")));
-        assert!(!ndef_has_keyword(&text_record("", "en")));
+        assert_eq!(
+            pattern_of_ndef(&text_record("BELL", "en"))
+                .unwrap()
+                .as_str(),
+            SHAVE_AND_A_HAIRCUT
+        );
+        assert_eq!(
+            pattern_of_ndef(&text_record(" bell ", "en-US"))
+                .unwrap()
+                .as_str(),
+            SHAVE_AND_A_HAIRCUT
+        );
+        // A card carrying its own rhythm.
+        assert_eq!(
+            pattern_of_ndef(&text_record("200,300,200,300", "en"))
+                .unwrap()
+                .as_str(),
+            "200,300,200,300"
+        );
+        assert!(pattern_of_ndef(&text_record("Doorbell", "en")).is_none());
+        assert!(pattern_of_ndef(&text_record("", "en")).is_none());
     }
 
     #[test]
@@ -420,14 +649,15 @@ mod tests {
         // First record is no longer the message end: clear ME on it.
         msg[0] &= !0x40;
         msg.extend_from_slice(&text_record("BELL", "en")).unwrap();
-        assert!(ndef_has_keyword(&msg));
+        assert_eq!(pattern_of_ndef(&msg).unwrap().as_str(), SHAVE_AND_A_HAIRCUT);
 
         // A long (non-short) record before the text record: 4-byte length.
         let mut long = heapless::Vec::<u8, 96>::new();
         long.extend_from_slice(&[0x80, 0x01, 0x00, 0x00, 0x00, 0x03, b'U', 0x00, 0x01, 0x02])
             .unwrap(); // MB only (no ME, no SR), type U, 3-byte payload
-        long.extend_from_slice(&text_record("BELL", "en")).unwrap();
-        assert!(ndef_has_keyword(&long));
+        long.extend_from_slice(&text_record("200,300,200", "en"))
+            .unwrap();
+        assert_eq!(pattern_of_ndef(&long).unwrap().as_str(), "200,300,200");
 
         // A record with an ID length byte (IL set) before the text record.
         let mut with_id = heapless::Vec::<u8, 96>::new();
@@ -437,63 +667,127 @@ mod tests {
         with_id
             .extend_from_slice(&text_record("BELL", "en"))
             .unwrap();
-        assert!(ndef_has_keyword(&with_id));
+        assert_eq!(
+            pattern_of_ndef(&with_id).unwrap().as_str(),
+            SHAVE_AND_A_HAIRCUT
+        );
     }
 
     #[test]
     fn ndef_ignores_non_text_malformed_and_utf16() {
         // URI record carrying the keyword is not a text record.
         let uri = [0xD1, 0x01, 0x05, b'U', 0x04, b'B', b'E', b'L', b'L'];
-        assert!(!ndef_has_keyword(&uri));
+        assert!(pattern_of_ndef(&uri).is_none());
         // External (MIME) type "T" is not RTD-Text.
-        assert!(!ndef_has_keyword(&[
-            0xD4, 0x01, 0x05, b'T', 0x02, b'e', b'n', b'B', b'E'
-        ]));
+        assert!(pattern_of_ndef(&[0xD4, 0x01, 0x05, b'T', 0x02, b'e', b'n', b'B', b'E']).is_none());
         // Chunked text record (CF set): not assembled, never matched.
-        assert!(!ndef_has_keyword(&[
-            0xF5, 0x01, 0x05, b'T', 0x02, b'e', b'n', b'B', b'E'
-        ]));
+        assert!(pattern_of_ndef(&[0xF5, 0x01, 0x05, b'T', 0x02, b'e', b'n', b'B', b'E']).is_none());
         // UTF-16 text record (status bit 7): skipped.
-        assert!(!ndef_has_keyword(&[
-            0xD1, 0x01, 0x0A, b'T', 0x82, b'e', b'n', 0, b'B', 0, b'E', 0, b'L', 0, b'L'
-        ]));
+        assert!(
+            pattern_of_ndef(&[
+                0xD1, 0x01, 0x0A, b'T', 0x82, b'e', b'n', 0, b'B', 0, b'E', 0, b'L', 0, b'L'
+            ])
+            .is_none()
+        );
         // Truncated frames never panic and never match.
         for cut in 0..text_record("BELL", "en").len() {
-            assert!(!ndef_has_keyword(&text_record("BELL", "en")[..cut]));
+            assert!(pattern_of_ndef(&text_record("BELL", "en")[..cut]).is_none());
         }
-        assert!(!ndef_has_keyword(&[]));
-        assert!(!ndef_has_keyword(&[0xD1]));
-        assert!(!ndef_has_keyword(&[0xD1, 0x01]));
+        assert!(pattern_of_ndef(&[]).is_none());
+        assert!(pattern_of_ndef(&[0xD1]).is_none());
+        assert!(pattern_of_ndef(&[0xD1, 0x01]).is_none());
         // Language length larger than the payload.
-        assert!(!ndef_has_keyword(&[0xD1, 0x01, 0x02, b'T', 0x3F, b'e']));
+        assert!(pattern_of_ndef(&[0xD1, 0x01, 0x02, b'T', 0x3F, b'e']).is_none());
     }
 
     #[test]
     fn raw_block_text_is_recognised_as_a_whole_word() {
         let mut block = [0u8; 16];
         block[..4].copy_from_slice(b"BELL");
-        assert!(raw_has_keyword(&block));
+        assert_eq!(
+            pattern_of_raw(&block).unwrap().as_str(),
+            SHAVE_AND_A_HAIRCUT
+        );
 
         let mut padded = [0xFFu8; 16];
         padded[..8].copy_from_slice(b"  bell  ");
         padded[8..].fill(0x00);
-        assert!(raw_has_keyword(&padded));
+        assert_eq!(
+            pattern_of_raw(&padded).unwrap().as_str(),
+            SHAVE_AND_A_HAIRCUT
+        );
+
+        // Raw pattern text in a block.
+        let mut rhythm = [0u8; 16];
+        rhythm[..9].copy_from_slice(b"200,300,2");
+        assert_eq!(pattern_of_raw(&rhythm).unwrap().as_str(), "200,300,2");
 
         let mut not_bell = [0u8; 16];
         not_bell[..8].copy_from_slice(b"DOORBELL");
-        assert!(!raw_has_keyword(&not_bell));
+        assert!(pattern_of_raw(&not_bell).is_none());
 
         // Keyword split across a non-printable byte is two runs.
         let mut split = [0u8; 16];
         split[..3].copy_from_slice(b"BEL");
         split[3] = 0x00;
         split[4] = b'L';
-        assert!(!raw_has_keyword(&split));
+        assert!(pattern_of_raw(&split).is_none());
 
         // A printable run that runs to the end of the buffer.
-        assert!(raw_has_keyword(b"\x00\x00BELL"));
-        assert!(!raw_has_keyword(&[0u8; 16]));
-        assert!(!raw_has_keyword(&[]));
+        assert_eq!(
+            pattern_of_raw(b"\x00\x00BELL").unwrap().as_str(),
+            SHAVE_AND_A_HAIRCUT
+        );
+        assert!(pattern_of_raw(&[0u8; 16]).is_none());
+        assert!(pattern_of_raw(&[]).is_none());
+    }
+
+    #[test]
+    fn raw_pattern_may_span_data_blocks_of_one_sector() {
+        // Sector data is read as one contiguous buffer, so the 51-char house
+        // pattern crosses the 16-byte block boundaries without trouble. A
+        // Classic 1K small sector only has 48 data bytes, so this needs a 4K
+        // big-sector buffer (240); a 1K card writes it as NDEF instead (see
+        // ndef_message_may_span_two_sectors).
+        let mut sector = [0u8; 240];
+        let p = "200,100,100,100,100,100,200,100,100,400,200,100,200";
+        sector[..p.len()].copy_from_slice(p.as_bytes());
+        assert_eq!(pattern_of_raw(&sector).unwrap().as_str(), p);
+        // 48 bytes (1K sector) are not enough for 51 characters.
+        assert!(pattern_of_raw(&sector[..48]).is_none());
+    }
+
+    #[test]
+    fn ndef_message_may_span_two_sectors() {
+        // The house pattern as NDEF Text text: 51 chars + record/TLV overhead
+        // is ~64 bytes, more than one 1K sector's 48-byte data area. The
+        // NDEF application continues in the next sector (data areas
+        // concatenate, trailers skipped).
+        let p = "200,100,100,100,100,100,200,100,100,400,200,100,200";
+        let mut ndef = heapless::Vec::<u8, 96>::new();
+        let rec = text_record(p, "en");
+        ndef.extend_from_slice(&rec).unwrap();
+        let mut msg = heapless::Vec::<u8, 128>::new();
+        msg.push(0x03).unwrap();
+        msg.push(ndef.len() as u8).unwrap();
+        msg.extend_from_slice(&ndef).unwrap();
+        msg.push(0xFE).unwrap();
+        assert!(msg.len() > 48, "must need a second sector");
+        assert!(msg.len() <= 96, "and fit in two");
+
+        // Sector 1's data area alone: header seen, message incomplete.
+        assert_eq!(ndef_tlv(&msg[..48]), NdefTlv::Incomplete);
+        assert!(!pattern_of_data(&msg[..48]).is_some_and(|x| x.as_str() == p));
+        // Concatenated with sector 2's data area: complete and extractable.
+        let joined = &msg[..];
+        assert_eq!(
+            ndef_tlv(joined),
+            NdefTlv::Complete {
+                start: 2,
+                len: ndef.len()
+            }
+        );
+        assert_eq!(pattern_of_data(joined).unwrap().as_str(), p);
     }
 
     #[test]
@@ -501,7 +795,7 @@ mod tests {
         // MCT-style: text sits directly in the sector's first block.
         let mut raw = [0u8; 48];
         raw[..4].copy_from_slice(b"BELL");
-        assert!(data_has_keyword(&raw));
+        assert_eq!(pattern_of_data(&raw).unwrap().as_str(), SHAVE_AND_A_HAIRCUT);
 
         // TagWriter-style: NDEF TLV then the message.
         let mut wrapped = [0u8; 48];
@@ -509,13 +803,25 @@ mod tests {
         wrapped[..t.len()].copy_from_slice(&t);
         // The raw scan alone must NOT see it: the language code glues to
         // the text ("enBELL"), so only the NDEF parse can match.
-        assert!(!raw_has_keyword(&wrapped));
-        assert!(data_has_keyword(&wrapped));
+        assert!(pattern_of_raw(&wrapped).is_none());
+        assert_eq!(
+            pattern_of_data(&wrapped).unwrap().as_str(),
+            SHAVE_AND_A_HAIRCUT
+        );
+
+        // TLV-wrapped custom pattern (longer than 16 bytes, spans blocks).
+        let mut wrapped_rhythm = [0u8; 48];
+        let t = tlv(&text_record("200,100,100,100,100,100", "en"));
+        wrapped_rhythm[..t.len()].copy_from_slice(&t);
+        assert_eq!(
+            pattern_of_data(&wrapped_rhythm).unwrap().as_str(),
+            "200,100,100,100,100,100"
+        );
 
         let other = tlv(&text_record("BEEP", "en"));
         let mut buf = [0u8; 48];
         buf[..other.len()].copy_from_slice(&other);
-        assert!(!data_has_keyword(&buf));
+        assert!(pattern_of_data(&buf).is_none());
     }
 
     #[test]
@@ -585,38 +891,29 @@ mod tests {
     #[test]
     fn bell_payload_matches_the_bell_firmware_contract() {
         // The BELL firmware alternates ring (even index) / pause (odd
-        // index), in milliseconds, comma-separated, digits only.
+        // index), in milliseconds, comma-separated, digits only. An odd
+        // token count is valid: when the list ends BELL resets its index
+        // to 0, which is even, so the relay is released.
         let tokens: heapless::Vec<u32, 32> = SHAVE_AND_A_HAIRCUT
             .split(',')
             .map(|t| t.parse::<u32>().expect("digits only"))
             .collect();
-        assert_eq!(tokens.len(), 14, "seven rings, seven pauses");
+        assert_eq!(tokens.len(), 13, "seven rings, six pauses — ends on a ring");
         assert!(tokens.iter().all(|&t| t > 0 && t <= 1000));
-        assert!(
-            tokens.len() % 2 == 0,
-            "ends on a pause so the relay releases"
-        );
-        // Even index = ring, odd = pause (BELL `update_my_mqtt`). Rhythm per
-        // notes.txt: "shave and a haircut" then the "two bits" answer, with
-        // the long breath (500 ms) before the answer and the held last note.
         let rings: heapless::Vec<u32, 16> = tokens.iter().step_by(2).copied().collect();
         let pauses: heapless::Vec<u32, 16> = tokens.iter().skip(1).step_by(2).copied().collect();
-        assert_eq!(rings, [200, 100, 100, 200, 200, 250, 400]);
-        assert_eq!(pauses, [250, 150, 150, 500, 300, 350, 500]);
+        // The owner's rhythm (2026-12-15), verbatim.
+        assert_eq!(rings, [200, 100, 100, 200, 100, 200, 200]);
+        assert_eq!(pauses, [100, 100, 100, 100, 400, 100]);
         assert_eq!(
-            pauses[..6]
+            pauses[..5]
                 .iter()
                 .enumerate()
                 .max_by_key(|&(_, p)| *p)
                 .unwrap()
                 .0,
-            3,
-            "the long breath falls after the fourth ring"
-        );
-        assert_eq!(
-            *rings.iter().max().unwrap(),
-            rings[6],
-            "the held final note"
+            4,
+            "the long breath (400 ms) falls before the last two rings"
         );
         assert_eq!(TOPIC, "bell");
     }
@@ -686,75 +983,5 @@ mod tests {
 
         // … and is never repeated where it would otherwise have come.
         assert_eq!(moved.iter().filter(|a| **a == (KeyB, Ndef)).count(), 1);
-    }
-
-    /// MAD1 as a phone leaves it on a 1K card: CRC, info byte, one AID per
-    /// sector starting at sector 1, NDEF (`0x11`) where the app went.
-    fn mad(ndef_sectors: &[usize]) -> heapless::Vec<u8, 32> {
-        let mut m = heapless::Vec::new();
-        m.extend_from_slice(&[0x04, 0x11, 0x03]).unwrap(); // CRC, info
-        m.resize(MAD_BYTES, 0x00).unwrap();
-        for &s in ndef_sectors {
-            let offset = if s <= 13 { 2 + s } else { 16 + (s - 14) };
-            m[offset] = tag_classify::MAD_AID_NDEF;
-        }
-        m
-    }
-
-    #[test]
-    fn mad_lists_the_ndef_sectors() {
-        // NFC Tools default: NDEF application in sector 1.
-        assert_eq!(mad_ndef_sectors(&mad(&[1])), 0b0000_0000_0000_0010);
-        // A card with the message continued over sectors 1..=4.
-        assert_eq!(mad_ndef_sectors(&mad(&[1, 2, 3, 4])), 0b0000_0000_0001_1110);
-        // The last three AIDs live in block 2.
-        assert_eq!(mad_ndef_sectors(&mad(&[13])), 1 << 13);
-        assert_eq!(mad_ndef_sectors(&mad(&[14])), 1 << 14);
-        assert_eq!(mad_ndef_sectors(&mad(&[15])), 1 << 15);
-
-        // Nothing listed, factory-formatted, empty or truncated: no NDEF.
-        assert_eq!(mad_ndef_sectors(&mad(&[])), 0);
-        assert_eq!(mad_ndef_sectors(&[0u8; 32]), 0);
-        assert_eq!(mad_ndef_sectors(&[]), 0);
-        // Truncated to CRC + info (no AID bytes yet).
-        assert_eq!(mad_ndef_sectors(&mad(&[1])[..3]), 0);
-        // Only block 1 read: sectors 1..=13 still resolve, 14 and 15 cannot.
-        assert_eq!(mad_ndef_sectors(&mad(&[1, 15])[..16]), 0b10);
-        // Sector 0 is never listed (the MAD itself lives there).
-        assert_eq!(mad_ndef_sectors(&mad(&[1])) & 1, 0);
-    }
-
-    #[test]
-    fn ndef_sectors_always_includes_sector_one_once_the_mad_key_opened_sector_zero() {
-        // An NDEF-formatted card whose MAD byte the table does not know
-        // (seen on a real NFC Tools card: sector 0 opened with the MAD key,
-        // the parse found nothing): sector 1 is still the NDEF sector.
-        let unknown_layout = {
-            let mut m = heapless::Vec::<u8, 32>::new();
-            m.extend_from_slice(&[0x0F, 0x00, 0x00, 0x00, 0xE1])
-                .unwrap();
-            m.resize(32, 0x00).unwrap();
-            m
-        };
-        assert_eq!(mad_ndef_sectors(&unknown_layout), 0);
-        assert_eq!(ndef_sectors(&unknown_layout), 1 << 1);
-
-        // A known layout keeps its extra sectors and gains nothing new.
-        assert_eq!(ndef_sectors(&mad(&[1, 2])), 0b110);
-        assert_eq!(ndef_sectors(&mad(&[3])), (1 << 3) | (1 << 1));
-        assert_eq!(ndef_sectors(&[]), 1 << 1);
-    }
-
-    #[test]
-    fn mask_has_bounds() {
-        let mask = ndef_sectors(&mad(&[15]));
-        assert!(mask_has(mask, 1));
-        assert!(mask_has(mask, 15));
-        assert!(!mask_has(mask, 2));
-        assert!(!mask_has(mask, 0));
-        // Out of the mask's range never indexes out of bounds.
-        assert!(!mask_has(mask, 64));
-        assert!(!mask_has(u64::MAX, 64));
-        assert!(mask_has(u64::MAX, 63));
     }
 }
