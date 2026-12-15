@@ -29,9 +29,12 @@
 //!    - `FLAG_REVOKED` => `inactive`
 //!    - `FLAG_OVERRIDDEN_BAN` => `overridden`
 //!    - `FLAG_OVERRIDDEN_ALLOW` => bypass expiry check => `granted`
-//!    - Active until check: if now_epoch > expiry_epoch (and not FLAG_EXPIRY_ABSENT) => `expired`.
-//!    - If not uncertain and expired => `expired`.
-//!    - If time is uncertain (`time_uncertain == true`): fail-open on cached policy (grant if not revoked/banned).
+//!    - `FLAG_EXPIRY_ABSENT` => `expired`: the verifier holds no `members` row
+//!      for this tag's member, so the membership lapsed (sync pruned it) or
+//!      never existed. Absence means lapsed, and lapsed means denied.
+//!    - Active until check: if now_epoch > expiry_epoch => `expired`.
+//!    - If time is uncertain (`time_uncertain == true`): fail-open on cached
+//!      policy (grant if not revoked/banned and the membership is established).
 //! 7. Uncommissioned reader (no valid master key) => `uncommissioned`.
 // allow: SIZE_OK — Pure cryptographic verification, state machine, WAL serialization, and extensive host tests for all decision paths
 
@@ -348,55 +351,67 @@ pub fn evaluate_tap(
         }
     };
 
-    // 5. Policy flags check
-    if (entry.flags & FLAG_REVOKED) != 0 {
+    // 5./6. Policy flags and expiry. Shared with the consult-ack path so both
+    // agree on what an entry means (see `entry_denial`).
+    if let Some(reason) = entry_denial(&entry, now_epoch_s, time_uncertain) {
         return TapDecision {
             decision: Decision::Deny,
-            reason: reasons::INACTIVE,
+            reason,
             advance_counter,
             key_version: Some(key_version),
         };
     }
 
-    if (entry.flags & FLAG_OVERRIDDEN_BAN) != 0 {
-        return TapDecision {
-            decision: Decision::Deny,
-            reason: reasons::OVERRIDDEN,
-            advance_counter,
-            key_version: Some(key_version),
-        };
-    }
-
-    // If explicit allow override is active, bypass expiry check
-    if (entry.flags & FLAG_OVERRIDDEN_ALLOW) != 0 {
-        return TapDecision {
-            decision: Decision::Grant,
-            reason: reasons::GRANTED,
-            advance_counter,
-            key_version: Some(key_version),
-        };
-    }
-
-    // 6. Expiry check
-    let has_expiry = (entry.flags & FLAG_EXPIRY_ABSENT) == 0 && entry.expiry_epoch > 0;
-    if has_expiry && !time_uncertain {
-        if now_epoch_s > entry.expiry_epoch {
-            return TapDecision {
-                decision: Decision::Deny,
-                reason: reasons::EXPIRED,
-                advance_counter,
-                key_version: Some(key_version),
-            };
-        }
-    }
-
-    // All policy checks passed (or time uncertain fail-open)
     TapDecision {
         decision: Decision::Grant,
         reason: reasons::GRANTED,
         advance_counter,
         key_version: Some(key_version),
     }
+}
+
+/// Policy evaluation from a roster entry.
+///
+/// `Some(reason)` denies, `None` grants. Shared by the local tap path and the
+/// consult-ack path in `node.rs`: the two used to carry duplicate copies of this
+/// logic, and they disagreed about [`FLAG_EXPIRY_ABSENT`]. The verifier sends
+/// that flag when it has no `members` row for the tag's member (the roster sync
+/// pruned it after the person left the Authentik membership group), which is
+/// exactly the state a device must deny. The ack path read it as "no expiry to
+/// check" and opened the door, while the verifier logged the same tap as
+/// `denied/expired` (2026-12-15, front door, tag 042c35ba851b90).
+///
+/// Time uncertainty still fails open on a cached policy, but only for a
+/// membership that is established: not knowing the clock is a reason to trust
+/// the cached expiry date, not a reason to overlook a missing membership row.
+pub fn entry_denial(
+    entry: &RosterEntry,
+    now_epoch_s: u32,
+    time_uncertain: bool,
+) -> Option<&'static str> {
+    if (entry.flags & FLAG_REVOKED) != 0 {
+        return Some(reasons::INACTIVE);
+    }
+
+    if (entry.flags & FLAG_OVERRIDDEN_BAN) != 0 {
+        return Some(reasons::OVERRIDDEN);
+    }
+
+    // An explicit allow override bypasses the expiry check, including a lapsed
+    // membership.
+    if (entry.flags & FLAG_OVERRIDDEN_ALLOW) != 0 {
+        return None;
+    }
+
+    if (entry.flags & FLAG_EXPIRY_ABSENT) != 0 {
+        return Some(reasons::EXPIRED);
+    }
+
+    if entry.expiry_epoch > 0 && !time_uncertain && now_epoch_s > entry.expiry_epoch {
+        return Some(reasons::EXPIRED);
+    }
+
+    None
 }
 
 /// Payload format for tap outbox record stored in WAL (rec_type = REC_TYPE_TAP = 0x01).
@@ -715,6 +730,67 @@ mod tests {
         assert_eq!(res_unc.decision, Decision::Grant);
         assert_eq!(res_unc.reason, reasons::GRANTED);
         assert!(res_unc.advance_counter);
+    }
+
+    /// The verifier sets `FLAG_EXPIRY_ABSENT` when it holds no `members` row for
+    /// the tag's member: the membership lapsed and the roster sync pruned it.
+    /// The ack and local paths used to read that as "no expiry to check" and
+    /// grant, opening the front door for a cancelled member (2026-12-15).
+    /// Lapsed must deny, and time uncertainty must not turn it into a grant.
+    #[test]
+    fn test_expiry_absent_denies_membership_lapse() {
+        let masters = [
+            MasterKey { key: TEST_MASTER, version: 1 },
+            MasterKey::default(),
+        ];
+        let uid = [0x04, 0x65, 0x22, 0xca, 0xbc, 0x5d, 0x80];
+        let tag_key = diversify_key(&TEST_MASTER, &uid);
+        let cmac = compute_sun_cmac(&tag_key, &uid, 20);
+
+        let lapsed_entry = RosterEntry {
+            uid,
+            counter: 10,
+            expiry_epoch: 0,
+            key_version: 1,
+            entry_gen: 1,
+            flags: FLAG_EXPIRY_ABSENT,
+        };
+
+        let res = evaluate_tap(&uid, 20, &cmac, Some(&lapsed_entry), None, &masters, 1700000500, false);
+        assert_eq!(res.decision, Decision::Deny);
+        assert_eq!(res.reason, reasons::EXPIRED);
+        assert!(res.advance_counter);
+
+        // Not knowing the clock trusts the cached expiry date; it does not
+        // make a missing membership row acceptable.
+        let res_unc = evaluate_tap(&uid, 20, &cmac, Some(&lapsed_entry), None, &masters, 1700000500, true);
+        assert_eq!(res_unc.decision, Decision::Deny);
+        assert_eq!(res_unc.reason, reasons::EXPIRED);
+        assert!(res_unc.advance_counter);
+    }
+
+    #[test]
+    fn test_entry_denial_precedence_over_lapse() {
+        let mut entry = RosterEntry {
+            uid: [0; 7],
+            counter: 0,
+            expiry_epoch: 0,
+            key_version: 1,
+            entry_gen: 1,
+            flags: FLAG_EXPIRY_ABSENT,
+        };
+        assert_eq!(entry_denial(&entry, 1_700_000_500, false), Some(reasons::EXPIRED));
+
+        // An explicit allow override is an operator decision and outranks a
+        // lapsed membership.
+        entry.flags |= FLAG_OVERRIDDEN_ALLOW;
+        assert_eq!(entry_denial(&entry, 1_700_000_500, false), None);
+
+        entry.flags |= FLAG_OVERRIDDEN_BAN;
+        assert_eq!(entry_denial(&entry, 1_700_000_500, false), Some(reasons::OVERRIDDEN));
+
+        entry.flags |= FLAG_REVOKED;
+        assert_eq!(entry_denial(&entry, 1_700_000_500, false), Some(reasons::INACTIVE));
     }
 
     #[test]

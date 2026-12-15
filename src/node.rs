@@ -746,19 +746,13 @@ async fn nfc_runner<I: pn532::Interface>(
                                                 (anchor.estimate_now(uptime_ms() as u64), anchor.is_time_uncertain())
                                             };
 
-                                            // Derive ack decision: if ack.entry is Some and not revoked/expired => grant, else deny
+                                            // Derive ack decision from the entry. Same policy
+                                            // function the local path uses, so a lapsed
+                                            // membership (FLAG_EXPIRY_ABSENT) denies here too.
                                             let (ack_dec, ack_reason) = if let Some(ref e) = ack.entry {
-                                                if (e.flags & tap_decision::FLAG_REVOKED) != 0 {
-                                                    (Decision::Deny, tap_decision::reasons::INACTIVE)
-                                                } else if (e.flags & tap_decision::FLAG_OVERRIDDEN_BAN) != 0 {
-                                                    (Decision::Deny, tap_decision::reasons::OVERRIDDEN)
-                                                } else {
-                                                    let has_expiry = (e.flags & tap_decision::FLAG_EXPIRY_ABSENT) == 0 && e.expiry_epoch > 0;
-                                                    if has_expiry && time_now > e.expiry_epoch && !time_uncertain {
-                                                        (Decision::Deny, tap_decision::reasons::EXPIRED)
-                                                    } else {
-                                                        (Decision::Grant, tap_decision::reasons::GRANTED)
-                                                    }
+                                                match tap_decision::entry_denial(e, time_now, time_uncertain) {
+                                                    Some(reason) => (Decision::Deny, reason),
+                                                    None => (Decision::Grant, tap_decision::reasons::GRANTED),
                                                 }
                                             } else {
                                                 (Decision::Deny, tap_decision::reasons::UNKNOWN_TAG)
