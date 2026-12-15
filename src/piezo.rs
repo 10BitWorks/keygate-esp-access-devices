@@ -374,20 +374,20 @@ pub const PATTERN_TABLE: &[(BeepEvent, &[Tone])] = &[
     (BeepEvent::AlarmWifi, &[(1200, 80)]),
     // Broker alarm: double 900 Hz 80 ms tone (separated by TONE_GAP_MS).
     (BeepEvent::AlarmBroker, &[(900, 80), (900, 80)]),
-    // Doorbell confirmation: "shave and a haircut — two bits" knocked on
-    // one note (E7), mirroring the CSV the bell itself plays. Four shorts,
-    // two for "and a hair", the held "cut", then the "two bits" answer
-    // (TONE_GAP_MS stands in for the rest).
+    // Doorbell confirmation: the house rhythm knocked on one note (E7),
+    // mirroring the CSV the bell itself plays (bell::SHAVE_AND_A_HAIRCUT):
+    // seven rings — 200,100,100,200,100,200,200 ms — halved, with
+    // TONE_GAP_MS standing in for the 100/400 ms rests.
     (
         BeepEvent::BellRung,
         &[
             (2637, 100),
-            (2637, 60),
-            (2637, 60),
+            (2637, 50),
+            (2637, 50),
+            (2637, 100),
+            (2637, 50),
             (2637, 100),
             (2637, 100),
-            (2637, 120),
-            (2637, 240),
         ],
     ),
 ];

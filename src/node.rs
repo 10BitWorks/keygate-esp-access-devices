@@ -94,9 +94,12 @@ pub static V2_REPORT_OUTBOUND: Channel<CriticalSectionRawMutex, heapless::String
 /// ~49 days — harmless for a delta measured within seconds of a tap.
 pub static TAP_T0_MS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// Doorbell ring request from the NFC loop to the MQTT pump. One slot, not a
-/// buffer: a full channel just means a ring is already queued.
-pub static BELL_OUTBOUND: Channel<CriticalSectionRawMutex, (), 1> = Channel::new();
+/// Doorbell ring request from the NFC loop to the MQTT pump: the pattern to
+/// ring (a card's own CSV, or `bell::SHAVE_AND_A_HAIRCUT` for the keyword).
+/// One slot, not a buffer: a full channel just means a ring is already
+/// queued.
+pub static BELL_OUTBOUND: Channel<CriticalSectionRawMutex, heapless::String<{ bell::MAX_PATTERN_LEN }>, 1> =
+    Channel::new();
 
 /// Millis-since-boot when the pending ring was requested. The pump drops a
 /// request older than [`bell::MAX_RING_AGE_MS`] instead of ringing late.
@@ -106,11 +109,12 @@ pub static BELL_REQUESTED_MS: core::sync::atomic::AtomicU32 = core::sync::atomic
 /// [`bell::COOLDOWN_MS`].
 static LAST_BELL_MS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// Ask the pump to ring the doorbell (doorbell card tapped). Rate-limited by
+/// Ask the pump to ring the doorbell with `pattern` (a card's keyword or
+/// pattern, already validated and canonicalised by `bell`). Rate-limited by
 /// [`bell::COOLDOWN_MS`]. Audible feedback is left to the pump, which only
 /// knows once the ring is actually on the wire — so a dropped or failed ring
 /// never sounds like success to the visitor outside.
-fn request_bell_ring(uid_hex: &str) {
+fn request_bell_ring(uid_hex: &str, pattern: &str) {
     use core::sync::atomic::Ordering;
     let now = uptime_ms();
     let last = LAST_BELL_MS.load(Ordering::Relaxed);
@@ -123,13 +127,21 @@ fn request_bell_ring(uid_hex: &str) {
         );
         return;
     }
+    let mut queued = heapless::String::<{ bell::MAX_PATTERN_LEN }>::new();
+    if queued.push_str(pattern).is_err() {
+        blog!("bell: pattern does not fit the queue ({})", bell::MAX_PATTERN_LEN);
+        return;
+    }
+    if BELL_OUTBOUND.try_send(queued).is_err() {
+        blog!("bell card uid={} — a ring is already queued, dropped", uid_hex);
+        return;
+    }
     LAST_BELL_MS.store(now, Ordering::Relaxed);
     BELL_REQUESTED_MS.store(now, Ordering::Relaxed);
-    let _ = BELL_OUTBOUND.try_send(());
     blog!(
         "bell card uid={} — ringing (\"{}\" on \"{}\")",
         uid_hex,
-        bell::SHAVE_AND_A_HAIRCUT,
+        pattern,
         bell::TOPIC
     );
 }
@@ -864,7 +876,11 @@ async fn nfc_runner<I: pn532::Interface>(
 }
 
 /// Non-DNA tag inspection routine (Plan D7).
-/// Single pass per tap event, <= 2s budget, partial results still logged, NEVER retries.
+///
+/// One bounded pass per tap event. Its only job today is the doorbell card:
+/// a MIFARE Classic / Ultralight card holding the keyword (`BELL`, house
+/// pattern) or a valid ring pattern of its own rings the bell (`bell`) with
+/// it. Nothing here touches door access — only DNA tags do that.
 async fn inspect_non_dna_tag<I: pn532::Interface>(
     pn: &mut Pn532<I, Pn532Delay, 300>,
     ev: &tag_debounce::TapEvent,
@@ -872,21 +888,13 @@ async fn inspect_non_dna_tag<I: pn532::Interface>(
 ) {
     status_led::set_state(status_led::LedState::TagReading);
 
-    let mut uri_buf = heapless::String::<128>::new();
-    let mut legacy_buf = heapless::String::<64>::new();
-    let mut bell_card = false;
-
-    match kind {
+    let ring_pattern = match kind {
         TagKind::MifareClassic1K | TagKind::MifareClassic4K => {
-            bell_card = scan_mifare_classic(pn, ev, kind, &mut uri_buf, &mut legacy_buf).await;
+            scan_mifare_classic(pn, ev, kind).await
         }
-        TagKind::UltralightFamily => {
-            bell_card = inspect_ultralight(pn, ev, &mut uri_buf).await;
-        }
-        _ => {
-            // Unknown or other tag type
-        }
-    }
+        TagKind::UltralightFamily => inspect_ultralight(pn).await,
+        _ => None,
+    };
 
     // Append WAL record for non-DNA tap (Plan D6/D7/Task 11)
     let now_epoch = {
@@ -926,227 +934,366 @@ async fn inspect_non_dna_tag<I: pn532::Interface>(
         let _ = write!(&mut uid_hex_str, "{:02X}", ev.uid[i]);
     }
 
-    // Log record at Ring tier:
-    // `tag uid=<hex> type=<kind> uid_truncated=<b> [uri=<...>] [legacy=<decoded>]`
-    if !uri_buf.is_empty() && !legacy_buf.is_empty() {
-        blog!(
-            "tag uid={} type={} uid_truncated={} uri={} legacy={}",
-            uid_hex_str.as_str(),
-            kind.as_str(),
-            ev.uid_truncated,
-            uri_buf.as_str(),
-            legacy_buf.as_str()
-        );
-    } else if !uri_buf.is_empty() {
-        blog!(
-            "tag uid={} type={} uid_truncated={} uri={}",
-            uid_hex_str.as_str(),
-            kind.as_str(),
-            ev.uid_truncated,
-            uri_buf.as_str()
-        );
-    } else if !legacy_buf.is_empty() {
-        blog!(
-            "tag uid={} type={} uid_truncated={} legacy={}",
-            uid_hex_str.as_str(),
-            kind.as_str(),
-            ev.uid_truncated,
-            legacy_buf.as_str()
-        );
-    } else {
-        blog!(
-            "tag uid={} type={} uid_truncated={}",
-            uid_hex_str.as_str(),
-            kind.as_str(),
-            ev.uid_truncated
-        );
-    }
+    // Log record at Ring tier: `tag uid=<hex> type=<kind> uid_truncated=<b>`
+    blog!(
+        "tag uid={} type={} uid_truncated={}",
+        uid_hex_str.as_str(),
+        kind.as_str(),
+        ev.uid_truncated
+    );
 
     // Doorbell card: ring now that the inspection log line is out.
-    if bell_card {
-        request_bell_ring(uid_hex_str.as_str());
+    if let Some(pattern) = ring_pattern.as_deref() {
+        request_bell_ring(uid_hex_str.as_str(), pattern);
     }
 
     status_led::set_state(status_led::LedState::MqttConnected);
 }
 
 /// One MIFARE Classic authentication exchange. `in_data_exchange` returns
-/// `Ok` only when the PN532 status byte is 0x00; a wrong key comes back as
-/// a card/RF error status (e.g. 0x14 authentication error), so `Ok` means
-/// the sector is open.
+/// `Ok` only when the PN532 status byte is 0x00. A wrong key comes back as
+/// `Err` — a card/RF error status, or the exchange timing out because the
+/// card simply never answers a key it does not hold — so `Ok` means the
+/// sector is open.
 async fn authenticate_mifare_sector<I: pn532::Interface>(
     pn: &mut Pn532<I, Pn532Delay, 300>,
     uid: &[u8],
     block: u8,
     key_type: tag_classify::MifareKeyType,
     key: &[u8; 6],
-) -> bool {
+) -> Result<(), nfc::NfcError> {
     match tag_classify::build_mifare_auth_frame(1, key_type, block, key, uid) {
-        Some(frame) => nfc::in_data_exchange(pn, 1, &frame[1..]).await.is_ok(),
-        None => false,
+        Some(frame) => nfc::in_data_exchange(pn, 1, &frame[1..]).await.map(|_| ()),
+        // Unreachable: Classic UIDs are 4 or 7 bytes.
+        None => Err(nfc::NfcError::ApduTooLarge),
     }
 }
 
-/// Open one sector with the default keys. `hint` (what opened the previous
-/// sector) is tried first; then key A and key B with the transport, NDEF
-/// and MAD keys — transport first, since a blank card is the common case.
-/// `None` when no default key opens the sector.
-async fn open_mifare_sector<I: pn532::Interface>(
-    pn: &mut Pn532<I, Pn532Delay, 300>,
-    uid: &[u8],
-    trailer: u8,
-    hint: Option<(tag_classify::MifareKeyType, &'static [u8; 6])>,
-) -> Option<(tag_classify::MifareKeyType, &'static [u8; 6])> {
-    if let Some((key_type, key)) = hint {
-        if authenticate_mifare_sector(pn, uid, trailer, key_type, key).await {
-            return Some((key_type, key));
+/// Bring a MIFARE Classic card back after a failed authentication. Until it
+/// is re-activated the card ignores every command, so the next key would
+/// never actually be tested. The PN532 target is released first so both
+/// ends start from a clean state — re-listing alone worked once and then
+/// failed on the next retry (front door, 2026-12-15) — and the card is
+/// listed again with the same `InListPassiveTarget` the tap itself used.
+/// `false` when the card is gone or another card answered.
+async fn reactivate_card<I: pn532::Interface>(pn: &mut Pn532<I, Pn532Delay, 300>, uid: &[u8]) -> bool {
+    nfc::release_target(pn, 0).await;
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            Timer::after(Duration::from_millis(40)).await;
         }
-    }
-    for key_type in [
-        tag_classify::MifareKeyType::KeyA,
-        tag_classify::MifareKeyType::KeyB,
-    ] {
-        // DEFAULT_KEYS order is MAD, NDEF, transport; probe in reverse.
-        for key in tag_classify::DEFAULT_KEYS.iter().rev() {
-            if Some((key_type, key)) == hint {
-                continue;
-            }
-            if authenticate_mifare_sector(pn, uid, trailer, key_type, key).await {
-                return Some((key_type, key));
-            }
-        }
-    }
-    None
-}
-
-/// Read a MIFARE Classic sector by sector with the default keys.
-///
-/// A sector carrying the doorbell keyword (raw block text or an NDEF Text
-/// record — see `bell`) ends the scan with `true`. Otherwise the first NDEF
-/// URI and ROT13 legacy identity found are kept for the ring log. One pass,
-/// bounded by [`bell::SCAN_BUDGET_MS`] in total, no retries.
-async fn scan_mifare_classic<I: pn532::Interface>(
-    pn: &mut Pn532<I, Pn532Delay, 300>,
-    ev: &tag_debounce::TapEvent,
-    kind: TagKind,
-    uri_out: &mut heapless::String<128>,
-    legacy_out: &mut heapless::String<64>,
-) -> bool {
-    let t0 = Instant::now();
-    let budget = Duration::from_millis(bell::SCAN_BUDGET_MS);
-    let uid = &ev.uid[..ev.uid_len as usize];
-    // What opened the previous sector, tried first on the next one: a
-    // uniform-key card then costs one exchange per sector after the first.
-    let mut hint: Option<(tag_classify::MifareKeyType, &'static [u8; 6])> = None;
-    let mut data = [0u8; bell::SECTOR_DATA_MAX];
-    let mut authenticated_any = false;
-    let mut expired = false;
-
-    'sectors: for index in 0..bell::sector_count(kind) {
-        if t0.elapsed() > budget {
-            expired = true;
-            break;
-        }
-        let Some(sector) = bell::sector(kind, index) else {
-            break;
-        };
-        let Some(open) = open_mifare_sector(pn, uid, sector.trailer, hint).await else {
-            continue;
-        };
-        hint = Some(open);
-        authenticated_any = true;
-
-        let mut len = 0usize;
-        for block in sector.first_data..sector.first_data + sector.data_blocks {
-            if t0.elapsed() > budget {
-                expired = true;
-                break 'sectors;
-            }
-            let read_frame = tag_classify::build_mifare_read_frame(1, block);
-            match nfc::in_data_exchange(pn, 1, &read_frame[1..]).await {
-                Ok(block_data) => {
-                    let n = block_data.len().min(16).min(data.len() - len);
-                    data[len..len + n].copy_from_slice(&block_data[..n]);
-                    len += n;
+        match nfc::poll_tag_result(pn).await {
+            Ok(Some(tag)) => {
+                let len = (tag.uid_len as usize).min(tag.uid.len());
+                if &tag.uid[..len] == uid {
+                    if attempt > 0 {
+                        blog!("mifare: card back on re-activation try {}", attempt + 1);
+                    }
+                    return true;
                 }
-                Err(e) => {
-                    blog!("mifare read blk{} err: {:?}", block, e);
-                    break;
-                }
+                blog!("mifare: a different card answered during re-activation — stopping");
+                return false;
             }
+            // No answer yet: settle and ask again.
+            Ok(None) => {}
+            Err(e) => blog!("mifare: re-activation poll error {:?}", e),
         }
-        if len == 0 {
-            continue;
-        }
-        let sector_data = &data[..len];
-
-        if bell::data_has_keyword(sector_data) {
-            blog!("bell keyword found in sector {}", index);
-            return true;
-        }
-
-        if uri_out.is_empty() {
-            if let Some(ndef_bytes) = tag_classify::find_ndef_tlv(sector_data) {
-                if let Ok(uri) = ntag424::extract_ndef_uri(ndef_bytes) {
-                    let _ = uri_out.push_str(uri);
-                }
-            }
-        }
-
-        if legacy_out.is_empty() {
-            let mut printable_buf = [0u8; 64];
-            let plen =
-                tag_classify::extract_printable_ascii(sector_data, 3, &mut printable_buf);
-            if plen > 0 {
-                if let Some(legacy) =
-                    tag_classify::inspect_legacy_identity(&mut printable_buf[..plen])
-                {
-                    let _ = legacy_out.push_str(legacy);
-                }
-            }
-        }
-    }
-
-    if expired {
-        blog!(
-            "mifare classic: scan budget ({} ms) reached",
-            bell::SCAN_BUDGET_MS
-        );
-    }
-    if !authenticated_any {
-        blog!("mifare classic: default-key auth failed");
     }
     false
 }
 
-/// Inspect MIFARE Ultralight / NTAG21x (Type 2 Tag direct READ commands, 4 pages = 16 bytes).
-/// Returns `true` for a doorbell card (NDEF Text record or raw text).
-async fn inspect_ultralight<I: pn532::Interface>(
+/// What became of one sector during the Classic scan.
+enum SectorOutcome {
+    /// A ring pattern (or the keyword → house pattern) was found in this
+    /// sector's raw text.
+    Ring(heapless::String<{ bell::MAX_PATTERN_LEN }>),
+    /// Opened with this attempt; `len` data bytes are in the caller's buffer.
+    Opened(bell::Attempt, usize),
+    /// No public default key opened it.
+    Locked,
+    /// Stop the scan: budget spent, or the card did not come back.
+    Stop,
+}
+
+#[derive(Default)]
+struct ScanStats {
+    attempts: u32,
+    opened: u32,
+}
+
+/// Open one sector and read its data blocks; check the raw text for the
+/// keyword or a pattern. NDEF Text records are assembled across sectors by
+/// the caller, because a message may run on into the next sector.
+#[allow(clippy::too_many_arguments)]
+async fn read_mifare_sector<I: pn532::Interface>(
     pn: &mut Pn532<I, Pn532Delay, 300>,
-    _ev: &tag_debounce::TapEvent,
-    uri_out: &mut heapless::String<128>,
-) -> bool {
-    // Read user memory starting from page 4 (pages 4..7 = 16 bytes)
-    // Frame: [target, 0x30, start_page]
-    let read_cmd = tag_classify::build_mifare_read_frame(1, 4);
-    match nfc::in_data_exchange(pn, 1, &read_cmd[1..]).await {
-        Ok(data) => {
-            if let Some(ndef_bytes) = tag_classify::find_ndef_tlv(data) {
-                if let Ok(uri) = ntag424::extract_ndef_uri(ndef_bytes) {
-                    let _ = uri_out.push_str(uri);
-                }
-            }
-            if bell::data_has_keyword(data) {
-                blog!("bell keyword found (ultralight)");
-                return true;
-            }
-            false
+    uid: &[u8],
+    index: usize,
+    sector: bell::Sector,
+    target: bell::Target,
+    hint: Option<bell::Attempt>,
+    t0: Instant,
+    budget: Duration,
+    data: &mut [u8],
+    stats: &mut ScanStats,
+) -> SectorOutcome {
+    // The tap itself left the card activated, so the first attempt goes out
+    // right away; every attempt after a FAILED one follows a re-activation
+    // (see `reactivate_card`).
+    let mut needs_reactivation = false;
+    let mut opened = None;
+    for &(key_type, key) in bell::probe_order(target, hint).iter() {
+        if t0.elapsed() > budget {
+            return SectorOutcome::Stop;
         }
-        Err(e) => {
-            blog!("ultralight read err: {:?}", e);
-            false
+        if needs_reactivation {
+            if !reactivate_card(pn, uid).await {
+                blog!("mifare: card did not come back after a failed auth — stopping");
+                return SectorOutcome::Stop;
+            }
+        }
+        let started = Instant::now();
+        stats.attempts += 1;
+        match authenticate_mifare_sector(pn, uid, sector.trailer, key_type, &key.bytes()).await {
+            Ok(()) => {
+                opened = Some((key_type, key));
+                break;
+            }
+            Err(e) => {
+                needs_reactivation = true;
+                blog!(
+                    "mifare s{} {}:{} failed {:?} +{} ms",
+                    index,
+                    key_type.label(),
+                    key.name(),
+                    e,
+                    started.elapsed().as_millis()
+                );
+            }
         }
     }
+    let Some(opened) = opened else {
+        return SectorOutcome::Locked;
+    };
+    stats.opened += 1;
+
+    let mut len = 0usize;
+    for block in sector.first_data..sector.first_data + sector.data_blocks {
+        if t0.elapsed() > budget {
+            return SectorOutcome::Stop;
+        }
+        let read_frame = tag_classify::build_mifare_read_frame(1, block);
+        match nfc::in_data_exchange(pn, 1, &read_frame[1..]).await {
+            Ok(block_data) => {
+                let n = block_data.len().min(16).min(data.len() - len);
+                data[len..len + n].copy_from_slice(&block_data[..n]);
+                len += n;
+            }
+            Err(e) => {
+                blog!("mifare s{} read blk{} err: {:?}", index, block, e);
+                break;
+            }
+        }
+    }
+    if len == 0 {
+        return SectorOutcome::Locked;
+    }
+    let mut pattern = heapless::String::<{ bell::MAX_PATTERN_LEN }>::new();
+    if bell::pattern_from_raw(&data[..len], &mut pattern) {
+        return SectorOutcome::Ring(pattern);
+    }
+    SectorOutcome::Opened(opened, len)
+}
+
+/// Read a MIFARE Classic looking for a doorbell ring. Returns the pattern to
+/// publish (the card's own CSV, or the house pattern for the keyword).
+///
+/// Classic has no unauthenticated read, so every sector is first opened
+/// with one of the public default keys (`bell::DefaultKey`). Sector 0 is
+/// probed MAD-key first; when that key opens it the card is NDEF-formatted:
+/// the NDEF message starts in sector 1 and may run on into the following
+/// sectors' data areas (a long pattern does not fit one sector), so those
+/// sectors are read with the NDEF key first and their data areas
+/// concatenated until the message TLV is complete. Everything after that
+/// follows in order, factory key first (previous key as a hint), checking
+/// each sector's raw text.
+///
+/// A failed authentication is expensive: the card stays deaf until it is
+/// re-activated, and that is another exchange. One pass, bounded by
+/// [`bell::SCAN_BUDGET_MS`] in total, never retries a sector that opened.
+async fn scan_mifare_classic<I: pn532::Interface>(
+    pn: &mut Pn532<I, Pn532Delay, 300>,
+    ev: &tag_debounce::TapEvent,
+    kind: TagKind,
+) -> Option<heapless::String<{ bell::MAX_PATTERN_LEN }>> {
+    let t0 = Instant::now();
+    let budget = Duration::from_millis(bell::SCAN_BUDGET_MS);
+    let uid = &ev.uid[..ev.uid_len as usize];
+    let sector_count = bell::sector_count(kind);
+    let mut data = [0u8; bell::SECTOR_DATA_MAX];
+    let mut stats = ScanStats::default();
+    let mut hint: Option<bell::Attempt> = None;
+    // NDEF-formatted card: collect the data areas from sector 1 on until the
+    // NDEF message TLV is complete.
+    let mut ndef_scan = false;
+    let mut ndef_buf = [0u8; bell::MAX_NDEF_LEN];
+    let mut ndef_len = 0usize;
+    let mut stopped = false;
+
+    for index in 0..sector_count {
+        let Some(sector) = bell::sector(kind, index) else {
+            break;
+        };
+        let target = if index == 0 {
+            bell::Target::Directory
+        } else if ndef_scan && ndef_len < bell::MAX_NDEF_LEN {
+            bell::Target::Ndef
+        } else {
+            bell::Target::Other
+        };
+        let hint_for = if target == bell::Target::Other { hint } else { None };
+        match read_mifare_sector(
+            pn, uid, index, sector, target, hint_for, t0, budget, &mut data, &mut stats,
+        )
+        .await
+        {
+            SectorOutcome::Ring(pattern) => {
+                nfc::release_target(pn, 0).await;
+                blog!("ring pattern found in sector {}", index);
+                return Some(pattern);
+            }
+            SectorOutcome::Opened(attempt, len) => {
+                hint = Some(attempt);
+                if index == 0 && attempt.1 == bell::DefaultKey::Mad {
+                    // NDEF-formatted (phone-written) card. The directory's
+                    // bytes are logged because formatters disagree on its
+                    // exact layout; the NDEF message always starts in
+                    // sector 1.
+                    ndef_scan = true;
+                    let mut mad_hex = heapless::String::<64>::new();
+                    for b in &data[..len.min(bell::MAD_BYTES)] {
+                        let _ = write!(&mut mad_hex, "{:02X}", b);
+                    }
+                    blog!(
+                        "mifare: NDEF-formatted card, sector 0 data={}",
+                        mad_hex.as_str()
+                    );
+                } else if target == bell::Target::Ndef && ndef_scan {
+                    let room = bell::MAX_NDEF_LEN - ndef_len;
+                    let n = len.min(room);
+                    ndef_buf[ndef_len..ndef_len + n].copy_from_slice(&data[..n]);
+                    ndef_len += n;
+                    match bell::ndef_tlv(&ndef_buf[..ndef_len]) {
+                        bell::NdefTlv::Complete {
+                            start,
+                            len: msg_len,
+                        } => {
+                            let mut pattern =
+                                heapless::String::<{ bell::MAX_PATTERN_LEN }>::new();
+                            if bell::pattern_from_ndef(
+                                &ndef_buf[start..start + msg_len],
+                                &mut pattern,
+                            ) {
+                                nfc::release_target(pn, 0).await;
+                                blog!("ring pattern found in NDEF message (sector {})", index);
+                                return Some(pattern);
+                            }
+                            blog!(
+                                "mifare: NDEF message without a ring text ({} bytes)",
+                                msg_len
+                            );
+                            ndef_scan = false;
+                        }
+                        // The message continues in the next sector.
+                        bell::NdefTlv::Incomplete => {}
+                        bell::NdefTlv::None => {
+                            ndef_scan = false;
+                        }
+                    }
+                }
+            }
+            SectorOutcome::Locked => {}
+            SectorOutcome::Stop => {
+                stopped = true;
+                break;
+            }
+        }
+    }
+
+    // Leave both ends in a clean state: the next tap (or member key) starts
+    // from a fresh activation instead of a stale, half-authenticated target.
+    nfc::release_target(pn, 0).await;
+
+    if stopped {
+        blog!(
+            "mifare classic: scan stopped early (budget {} ms reached or card gone)",
+            bell::SCAN_BUDGET_MS
+        );
+    }
+    blog!(
+        "mifare classic: no ring pattern (sectors read {} of {}, attempts {}, +{} ms)",
+        stats.opened,
+        sector_count,
+        stats.attempts,
+        t0.elapsed().as_millis()
+    );
+    None
+}
+
+/// Inspect MIFARE Ultralight / NTAG21x. A Type 2 Tag needs no key: pages
+/// from 4 on are read straight out (16 bytes per READ) and the NDEF message
+/// assembled the same way as on Classic. `Some(pattern)` for a doorbell
+/// card (keyword or pattern, raw text or NDEF Text record).
+async fn inspect_ultralight<I: pn532::Interface>(
+    pn: &mut Pn532<I, Pn532Delay, 300>,
+) -> Option<heapless::String<{ bell::MAX_PATTERN_LEN }>> {
+    let mut buf = [0u8; bell::MAX_NDEF_LEN];
+    let mut len = 0usize;
+    let mut page: u8 = 4;
+    while len < bell::MAX_NDEF_LEN {
+        // Frame: [target, 0x30, start_page] — 4 pages (16 bytes) per read.
+        let read_cmd = tag_classify::build_mifare_read_frame(1, page);
+        let chunk = match nfc::in_data_exchange(pn, 1, &read_cmd[1..]).await {
+            Ok(d) => d,
+            Err(e) => {
+                blog!("ultralight read page {} err: {:?}", page, e);
+                break;
+            }
+        };
+        let n = chunk.len().min(buf.len() - len);
+        buf[len..len + n].copy_from_slice(&chunk[..n]);
+        len += n;
+
+        let mut pattern = heapless::String::<{ bell::MAX_PATTERN_LEN }>::new();
+        if bell::pattern_from_raw(&buf[..len], &mut pattern) {
+            blog!("ring pattern found (ultralight raw)");
+            return Some(pattern);
+        }
+        match bell::ndef_tlv(&buf[..len]) {
+            bell::NdefTlv::Complete {
+                start,
+                len: msg_len,
+            } => {
+                if bell::pattern_from_ndef(&buf[start..start + msg_len], &mut pattern) {
+                    blog!("ring pattern found (ultralight NDEF)");
+                    return Some(pattern);
+                }
+                blog!(
+                    "ultralight: NDEF message without a ring text ({} bytes)",
+                    msg_len
+                );
+                return None;
+            }
+            // Message continues in the next pages.
+            bell::NdefTlv::Incomplete => {}
+            bell::NdefTlv::None => {
+                blog!("ultralight: no BELL/pattern text in pages 4..");
+                return None;
+            }
+        }
+        page = page.saturating_add(4);
+    }
+    None
 }
 
 /// Helper to execute the cryptographic provisioning sequence on the tapped tag.
@@ -1866,7 +2013,7 @@ async fn mqtt_runner(
                     //     doorbell card tap). Latency-sensitive — someone is
                     //     standing at the door — so it rides ahead of the
                     //     v2 and outbox work below.
-                    while BELL_OUTBOUND.try_receive().is_ok() {
+                    while let Ok(ring_pattern) = BELL_OUTBOUND.try_receive() {
                         let requested_ms = BELL_REQUESTED_MS.load(core::sync::atomic::Ordering::Relaxed);
                         let age_ms = uptime_ms().saturating_sub(requested_ms);
                         if requested_ms == 0 || age_ms > bell::MAX_RING_AGE_MS {
@@ -1877,7 +2024,7 @@ async fn mqtt_runner(
                             let _ = PZ.try_send(BeepEvent::Denied);
                             continue;
                         }
-                        let pkt = Publication::new(bell::TOPIC, bell::SHAVE_AND_A_HAIRCUT)
+                        let pkt = Publication::new(bell::TOPIC, ring_pattern.as_str())
                             .qos(minimq::QoS::AtLeastOnce);
                         match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
                             Ok(Ok(_)) => {
