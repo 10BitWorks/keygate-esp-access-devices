@@ -12,6 +12,13 @@ env:
 jobs:
   host-tests:
     runs-on: ubuntu-latest
+    env:
+      # `config.rs` reads these with `env!` at compile time; the lib (and so
+      # its host tests) cannot build without them. Dummy values only.
+      WIFI_SSID: ci
+      WIFI_PASS: ci
+      MQTT_USER: ci
+      MQTT_PASSWORD: ci
     steps:
       - uses: actions/checkout@v4
       - name: Install stable Rust
