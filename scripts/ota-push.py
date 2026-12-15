@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """OTA push: stream a firmware image to a keygate node over MQTT.
 
-Usage: scripts/ota-push.py [image] [device] [broker] [--prod] [--wait-secs N] [--expect-rollback --sha <hex>] [--user USER] [--pass PASS]
+Usage: scripts/ota-push.py [image] [device] [broker] [--port N] [--prod] [--wait-secs N] [--expect-rollback --sha <hex>] [--user USER] [--pass PASS]
 
 Positional arguments (backward-compatible):
   image        path to firmware .bin (default: /tmp/keygate-app.bin)
@@ -10,6 +10,10 @@ Positional arguments (backward-compatible):
 
 Options:
   --prod                  explicitly authorize OTA push to production device IDs
+  --port N                broker port (default 1883). Behind the open-by-default
+                          broker design the OTA topics are only publishable
+                          from the authenticated listener, e.g. --port 1884
+                          --user keygate-ops --pass <KEYGATE_OPS_MQTT_PASSWORD>
   --user USER             MQTT username (falls back to MQTT_USERNAME env var)
   --pass PASS             MQTT password (falls back to MQTT_PASSWORD env var)
   --pace-ms N             inter-chunk delay (default 20; raise for weak Wi-Fi)
@@ -82,6 +86,12 @@ parser.add_argument(
     "--prod",
     action="store_true",
     help="explicitly authorize OTA push to production device IDs",
+)
+parser.add_argument(
+    "--port",
+    type=int,
+    default=1883,
+    help="broker port (default: 1883)",
 )
 parser.add_argument(
     "--user",
@@ -253,7 +263,7 @@ if MQTT_USER or MQTT_PASS:
 cli.on_connect = on_connect
 cli.on_subscribe = on_subscribe
 cli.on_message = on_message
-cli.connect(BROKER, 1883, keepalive=30)
+cli.connect(BROKER, args.port, keepalive=30)
 cli.loop_start()
 for _ in range(50):
     if state["subbed"]:

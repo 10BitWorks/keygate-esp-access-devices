@@ -86,18 +86,34 @@ channel). Patterns (`freq Hz × ms`, gap-separated for multi-tone):
 There is no doorbell button outside. A plain card whose text says **BELL**
 rings the shop doorbell when tapped on the reader:
 
-- **Card:** any default-key MIFARE Classic 1K/4K (or Ultralight/NTAG21x)
-  holding the text `BELL` either as an NDEF Text record (NFC Tools / NXP
-  TagWriter) or as raw ASCII in a data block (MIFARE Classic Tool). Matched
-  case-insensitively as a whole word — `bell`, ` Bell ` work; `DOORBELL`
-  does not. No enrollment, no roster row: the text *is* the card.
-- **Flow:** non-DNA tap → the reader scans the card's sectors with the
-  default keys (≤ 1.5 s, no retries) → on a match it publishes to MQTT
-  topic `bell` (QoS 1). Once the broker acknowledges, the piezo plays the
-  knock pattern above so the visitor hears the acknowledgement; a ring that
-  was dropped or failed plays the denied jingle instead. Nothing is sent to
-  the verifier beyond the usual non-DNA tap record; the relay is never
-  touched.
+- **Card:** a MIFARE Classic 1K/4K carrying the public default keys, or an
+  Ultralight/NTAG21x, holding the text `BELL` either as an NDEF Text record
+  (NFC Tools / NXP TagWriter) or as raw ASCII in a data block (MIFARE
+  Classic Tool). Matched case-insensitively as a whole word — `bell`,
+  ` Bell ` work; `DOORBELL` does not. No enrollment, no roster row: the
+  text *is* the card.
+- **Why keys, and which:** Classic has no unauthenticated read — every
+  sector must be opened with its key before anything in it can be read.
+  The reader tries the three *public* defaults: `A0A1A2A3A4A5` (MAD, the
+  directory a phone writes to sector 0), `D3F7D3F7D3F7` (NDEF application)
+  and `FFFFFFFFFFFF` (factory blank). Sector 0 is probed MAD-key first;
+  when that opens it the card is NDEF-formatted and the MAD names the NDEF
+  sectors, so those are read next with the NDEF key — a phone-written card
+  opens every sector on the first attempt. Other sectors try the factory
+  key first, then the key that opened the previous sector. A card keyed by
+  hand (none of the three) cannot be read; rewrite it with default keys.
+- **Failed attempts are expensive:** the card goes deaf after a wrong key
+  until it is re-activated (`InListPassiveTarget`), and the attempt itself
+  costs up to a 500 ms exchange timeout. The reader re-activates before
+  every retry and bounds the whole scan to 6 s, stopping the moment `BELL`
+  is found. Every attempt is logged: `mifare s<sector> <A|B>:<key> failed
+  <error> +<ms>`.
+- **Flow:** non-DNA tap → the reader scans the card (above) → on a match it
+  publishes to MQTT topic `bell` (QoS 1). Once the broker acknowledges, the
+  piezo plays the knock pattern above so the visitor hears the
+  acknowledgement; a ring that was dropped or failed plays the denied
+  jingle instead. Nothing is sent to the verifier beyond the usual non-DNA
+  tap record; the relay is never touched.
 - **Bell side:** `10BitWorks/BELL` (ESP8266) subscribes to `bell` and plays
   a CSV of milliseconds as ring, pause, ring, pause … — the payload is
   `200,250,100,150,100,150,200,500,200,300,250,350,400,500` ("shave and a
@@ -214,7 +230,25 @@ When `KEYGATE_CHIP=esp32` is set, `run-in-rust-container.sh` automatically:
 - Sets `RUSTUP_TOOLCHAIN=esp`.
 - Injects `--target xtensa-esp32-none-elf` and `-Zbuild-std=core,alloc`.
 - Injects `--no-default-features --features chip-esp32,board-esp32-devkit-door`.
-- Sources `.env` first, followed by `.env.esp32` if present.
+- Sources `.env` for the build-time variables.
+
+Overriding `.env` for one build: `.env` is sourced *inside* the container,
+after the outer environment, so an exported variable never wins over a line
+in it. Set `KEYGATE_ENV=<file>` to name one more env file, sourced last:
+
+```bash
+# Production front-door reader (identity keygate-frontdoor from .env, plus
+# the authenticated broker port and that principal's password):
+KEYGATE_CHIP=esp32 KEYGATE_ENV=.env.frontdoor ./run-in-rust-container.sh cargo build --release
+espflash save-image --chip esp32 \
+    target/xtensa-esp32-none-elf/release/keygate-esp-access-devices \
+    keygate-frontdoor-$(git rev-parse --short HEAD).bin
+```
+
+Build identity facts worth knowing before flashing anything:
+- The MQTT **username is `DEVICE_ID`** (`.auth(config::DEVICE_ID, …)`); `MQTT_USER` in `.env` is not read by the firmware.
+- `.env.<chip>` (e.g. `.env.esp32`) is **never sourced**: `$KEYGATE_CHIP` does not reach the `--pure` container. Do not rely on it.
+- CI is compile-only with dummy credentials and publishes no artifacts; every flashable image is a local build like the one above.
 
 ### Interactive Bench Flash (classic ESP32 door board)
 
