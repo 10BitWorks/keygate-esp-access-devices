@@ -26,7 +26,7 @@
 
 ## Wi-Fi & MQTT
 - **Wi-Fi Connection:** Connects to fleet SSID — see local `.env` only, never commit.
-- **MQTT Broker:** Connect to `broker.10bit` port `1883` (default IP `10.7.1.106`).
+- **MQTT Broker:** Connect to `broker.10bit` port `1883` (default IP `10.7.1.106`) — the open maker listener. **Production keygate principals (verifier, readers, ops) use the authenticated listener `tcp:keygate` on port `1884`**: set `MQTT_PORT=1884` and the principal's password at build time (`KEYGATE_ENV=.env.frontdoor` for the front door), because on 1883 the file ACL denies all keygate control publishes/subscriptions regardless of username (open-by-default broker design, 2026-12-15; verifier runbook §6.7).
 - **MQTT Auth Topic:** Publish auth requests to `access/<device_id>/auth`.
 - **MQTT Cmd Topic:** Listen for door commands on `access/<device_id>/cmd`.
 - **MQTT Presence Topic:** Retained LWT offline and online on `access/<device_id>/presence`.
