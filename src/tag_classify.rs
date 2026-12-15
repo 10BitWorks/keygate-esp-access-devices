@@ -8,7 +8,7 @@
 //! # Standards Reference
 //! - ISO/IEC 14443-3: ATQA (Answer To Request type A) and SAK (Select Acknowledge).
 //! - NXP AN10833: MIFARE Type Identification Procedure.
-//! - NXP MIFARE Classic 1K / 4K specifications; NFC Forum "MIFARE Application Directory" (MAD) and "Type MIFARE Classic" NDEF mapping.
+//! - NXP MIFARE Classic 1K / 4K specifications; NFC Forum "Type MIFARE Classic" NDEF mapping.
 //! - NFC Forum Type 2 Tag / Type 4 Tag Operation Specifications.
 //!
 //! Legacy-card inspection (ROT13 email identities, printable-string dumps,
@@ -129,8 +129,6 @@ pub const KEY_FACTORY: [u8; 6] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]; // Transp
 /// NDEF, factory). The probe order per sector is `bell::probe_order`.
 pub static DEFAULT_KEYS: &[[u8; 6]] = &[KEY_MAD, KEY_NDEF, KEY_FACTORY];
 
-/// AID of the NDEF application in the MIFARE Application Directory.
-pub const MAD_AID_NDEF: u8 = 0x11;
 
 /// Key type for MIFARE Classic authentication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
