@@ -1,5 +1,10 @@
 #![no_std]
 
+extern crate alloc;
+
+#[cfg(test)]
+extern crate std;
+
 // The IRQ readiness path drives the door board's GPIO4 (PN532 P70_IRQ) and is
 // wired into the classic-ESP32 door setup only. Fail fast with a clear
 // message instead of opaque cfg errors if the feature is enabled elsewhere.
@@ -16,11 +21,27 @@ pub mod ntag424;
 pub mod diag;
 pub mod cmd;
 pub mod auth_msg;
+pub mod bell;
 pub mod reader_supervisor;
 pub mod piezo;
 pub mod provision;
 pub mod provision_flow;
 pub mod ota_probation;
+pub mod conn_alarm;
+pub mod config;
+pub mod keygate_store;
+pub mod tap_decision;
+pub mod exchange;
+pub mod tag_classify;
+pub mod tag_debounce;
+pub mod mqtt_error;
+
+#[cfg(test)]
+pub mod cross_repo_parity;
+
+/// Shared paced-access driver for onboard NOR flash (target-only).
+#[cfg(any(target_arch = "riscv32", target_arch = "xtensa"))]
+pub mod flash_dev;
 
 /// OTA firmware updates over MQTT (target-only: needs the flash driver).
 #[cfg(any(target_arch = "riscv32", target_arch = "xtensa"))]

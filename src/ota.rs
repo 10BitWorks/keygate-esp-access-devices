@@ -21,6 +21,8 @@
 //! That is exactly the ESP-IDF bootloader's rule
 //! (`esp_rom_crc32_le(UINT32_MAX, &ota_seq, 4)`); the marker fields [4..28) are
 //! OUTSIDE the CRC span. Pinned vectors: seq=1 -> 0x4743989a, seq=2 -> 0x55f63774.
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use esp_println::println;
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -30,6 +32,7 @@ use embedded_storage::nor_flash::NorFlash;
 use embedded_storage::ReadStorage;
 use esp_storage::FlashStorage;
 
+use crate::flash_dev::{self, FLASH};
 use crate::ota_probation::{self, MarkerState};
 
 /// Static buffer for 4KB otadata sector operations, avoiding stack allocation.
@@ -116,9 +119,34 @@ struct Rx {
     target_seq: u32,
     target_idx: usize,
     last_activity_ms: u64,
+    last_hold_report_ms: u64,
 }
 
 static RX: Mutex<CriticalSectionRawMutex, Option<Rx>> = Mutex::new(None);
+
+static OTA_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Returns true if an OTA transfer is currently active (meta accepted, not yet ended/aborted).
+pub fn transfer_active() -> bool {
+    OTA_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Check if an OTA receive session is currently active (used to interlock multi-sector store maintenance).
+pub async fn ota_rx_active() -> bool {
+    transfer_active()
+}
+
+fn set_transfer_active(active: bool) {
+    OTA_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+pub use crate::ota_probation::{classify_offset, OffsetAction};
+
+/// Streaming transfer CRC32 — zlib-compatible so the host script's
+/// `zlib.crc32` matches byte-for-byte.
+pub fn crc32(data: &[u8]) -> u32 {
+    crc32_update(0, data)
+}
 
 /// Status messages for `access/<id>/ota/status` (drained by the MQTT task).
 pub static STATUS_OUTBOUND: embassy_sync::channel::Channel<
@@ -134,12 +162,9 @@ fn status(msg: &str) {
     let _ = write!(s, "{}", msg);
     let _ = STATUS_OUTBOUND.try_send(s);
 }
-static FLASH: Mutex<CriticalSectionRawMutex, Option<FlashStorage<'static>>> =
-    Mutex::new(None);
-
-/// Hand the flash peripheral to the OTA module (once, from `main`).
+/// Hand the flash peripheral to the shared flash driver (once, from `main`).
 pub async fn init_flash(flash: FlashStorage<'static>) {
-    *FLASH.lock().await = Some(flash);
+    flash_dev::init(flash).await;
 }
 
 /// Decode the otadata sector: highest valid entry across both 4KB sectors
@@ -148,11 +173,11 @@ pub async fn init_flash(flash: FlashStorage<'static>) {
 /// Validity is the bootloader's rule: `seq != 0xFFFFFFFF && stored == entry_crc(seq)`,
 /// where the CRC covers only the 4 seq bytes. Returns the boot seq of the RUNNING
 /// image (default 1 => ota_0).
-fn current_seq(flash: &mut FlashStorage) -> u32 {
+async fn current_seq() -> u32 {
     let mut e0 = [0u8; 32];
     let mut e1 = [0u8; 32];
-    let _ = flash.read(OTADATA_OFF, &mut e0);
-    let _ = flash.read(OTADATA_OFF + 0x1000, &mut e1);
+    let _ = flash_dev::read(OTADATA_OFF, &mut e0).await;
+    let _ = flash_dev::read(OTADATA_OFF + 0x1000, &mut e1).await;
     let mut best: Option<u32> = None;
     for e in [&e0, &e1] {
         let seq = u32::from_le_bytes(e[0..4].try_into().unwrap());
@@ -178,13 +203,7 @@ pub async fn on_meta(payload: &[u8]) {
         crate::blog!("ota meta: bad size {}", meta.size);
         return;
     }
-    let mut flash_guard = FLASH.lock().await;
-    let Some(flash) = flash_guard.as_mut() else {
-        println!("[ota] flash not initialized");
-        crate::blog!("ota: flash not initialized");
-        return;
-    };
-    let cur = current_seq(flash);
+    let cur = current_seq().await;
     let target_seq = cur + 1;
     let target_idx = ((target_seq - 1) % 2) as usize;
     let (target_off, target_len) = OTA_SLOTS[target_idx];
@@ -197,6 +216,7 @@ pub async fn on_meta(payload: &[u8]) {
     // chip hiccups — the watchdog then reboots and the OLD build keeps
     // guarding the door (otadata is only written after full verification).
     status("begin: erasing");
+    set_transfer_active(true);
 
     *RX.lock().await = Some(Rx {
         size: meta.size,
@@ -212,50 +232,63 @@ pub async fn on_meta(payload: &[u8]) {
         target_seq,
         target_idx,
         last_activity_ms: Instant::now().as_millis() as u64,
+        last_hold_report_ms: 0,
     });
 }
 
 /// `ota/data`: wire format `[u32 LE offset][bytes]`. The offset makes the
 /// handler idempotent under QoS1 duplicate delivery: duplicates are
-/// ignored, gaps abort the transfer.
+/// ignored, gaps hold position and publish awaiting status.
 pub async fn on_data(payload: &[u8]) {
     if payload.len() < 4 {
         return;
     }
     let off = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
     let chunk = &payload[4..];
-    let mut guard = FLASH.lock().await;
-    let Some(flash) = guard.as_mut() else {
-        return;
-    };
     let mut state = RX.lock().await;
     let Some(rx) = state.as_mut() else {
         return;
     };
-    if off != rx.written as usize {
-        if off < rx.written as usize {
-            return; // QoS1 duplicate — already written
+
+    match classify_offset(off, rx.written as usize, rx.erasing) {
+        OffsetAction::IgnoreErasing => {
+            // Still erasing sectors: ignore data chunk until erase completes
+            return;
         }
-        crate::blog!("ota: gap at {} (expected {}) — aborting", off, rx.written);
-        println!("[ota] gap at {} (expected {}) — aborting", off, rx.written);
-        *state = None;
-        return;
+        OffsetAction::Duplicate => {
+            // QoS1 duplicate — already written
+            return;
+        }
+        OffsetAction::Hold => {
+            // Gap detected: do NOT abort. Rate-limited log (~1/s) and publish "awaiting {written}".
+            let now_ms = Instant::now().as_millis() as u64;
+            if now_ms.saturating_sub(rx.last_hold_report_ms) >= 1_000 {
+                rx.last_hold_report_ms = now_ms;
+                crate::blog!("ota: gap at {} (awaiting {}) — holding", off, rx.written);
+                println!("[ota] gap at {} (awaiting {}) — holding", off, rx.written);
+
+                let mut buf = heapless::String::<64>::new();
+                use core::fmt::Write as _;
+                let _ = write!(buf, "awaiting {}", rx.written);
+                status(buf.as_str());
+            }
+            return;
+        }
+        OffsetAction::Accept => {}
     }
-    if rx.erasing {
-        status("busy: still erasing (host should retry meta)");
-        *state = None;
-        return;
-    }
+
     if rx.written + chunk.len() as u32 > rx.size {
         println!("[ota] overflow");
         crate::blog!("ota: overflow {} > {}", rx.written + chunk.len() as u32, rx.size);
+        set_transfer_active(false);
         *state = None;
         return;
     }
     let pos = rx.target_off + rx.written;
-    if flash.write(pos, chunk).is_err() {
+    if flash_dev::write_paced(pos, chunk).await.is_err() {
         println!("[ota] write failed @{}", pos);
         crate::blog!("ota: write failed @{}", pos);
+        set_transfer_active(false);
         *state = None;
         return;
     }
@@ -275,10 +308,6 @@ const ERASE_BATCH: u32 = 1;
 
 /// Returns true when no batched erase is pending.
 pub async fn erase_tick() -> bool {
-    let mut guard = FLASH.lock().await;
-    let Some(flash) = guard.as_mut() else {
-        return true;
-    };
     let mut state = RX.lock().await;
     let Some(rx) = state.as_mut() else {
         return true;
@@ -292,11 +321,12 @@ pub async fn erase_tick() -> bool {
             status("receiving: erase complete — send data");
             return true;
         }
-        let r = flash.erase(rx.erase_next, rx.erase_next + SECTOR);
+        let r = flash_dev::erase_sector_paced(rx.erase_next).await;
         if r.is_err() {
             status("erase failed — transfer aborted");
             println!("[ota] erase failed at {:#x}", rx.erase_next);
             crate::blog!("ota: erase failed at {:#x}", rx.erase_next);
+            set_transfer_active(false);
             *state = None;
             return true;
         }
@@ -342,6 +372,7 @@ pub async fn on_end() {
             rx.crc_got,
             rx.crc_want
         );
+        set_transfer_active(false);
         *state = None;
         return;
     }
@@ -370,6 +401,8 @@ pub async fn on_end() {
     if flash.erase(target_sector_off, target_sector_off + 0x1000).is_err() {
         println!("[ota] otadata erase failed — old build keeps running");
         crate::blog!("ota: otadata erase failed — old build keeps running");
+        set_transfer_active(false);
+        *state = None;
         return;
     }
 
@@ -390,6 +423,8 @@ pub async fn on_end() {
     if write_failed {
         println!("[ota] otadata write failed — old build keeps running");
         crate::blog!("ota: otadata write failed — old build keeps running");
+        set_transfer_active(false);
+        *state = None;
         return;
     }
 
@@ -403,6 +438,7 @@ pub async fn on_end() {
         new_idx,
         new_seq
     );
+    set_transfer_active(false);
     *state = None;
     drop(state);
     drop(guard);
@@ -608,6 +644,7 @@ pub async fn rx_timeout_check(now_ms: u64) {
         status("idle: transfer timed out");
         println!("[ota] RX timeout ({} ms idle) — aborting", now_ms.saturating_sub(rx.last_activity_ms));
         crate::blog!("ota: RX timeout — aborting");
+        set_transfer_active(false);
         *state = None;
     }
 }
@@ -618,5 +655,6 @@ pub async fn confirm_locked() -> Result<(), ()> {
     let Some(flash) = guard.as_mut() else { return Err(()) };
     confirm(flash).await
 }
+
 
 

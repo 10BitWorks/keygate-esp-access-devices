@@ -17,12 +17,19 @@ use esp_hal::clock::CpuClock;
 #[macro_use]
 mod diag;
 mod auth_msg;
+mod bell;
 mod board;
 mod cmd;
 mod config;
+mod conn_alarm;
+mod exchange;
+mod flash_dev;
+mod keygate_store;
 mod nfc;
 mod node;
+mod mqtt_error;
 mod ntag424;
+mod tap_decision;
 mod ota;
 mod ota_probation;
 mod piezo;
@@ -32,6 +39,7 @@ mod provision_flow;
 mod reader_supervisor;
 mod relay;
 mod status_led;
+mod tag_classify;
 mod tag_debounce;
 
 // Provide the application descriptor for the second-stage bootloader.
@@ -91,7 +99,7 @@ pub async fn wdt_feeder() -> ! {
 /// is the bench wedge drill itself: wedge -> RWDT reset.)
 #[cfg(feature = "bench-wedge")]
 pub(crate) fn rwdt_diag(tag: &str) {
-    esp_println::println!("[rwdt] {}", tag);
+    crate::blog_serial!("[rwdt] {}", tag);
 }
 
 #[embassy_executor::task]
@@ -103,6 +111,8 @@ async fn net_task(
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
+    crate::blog!("boot: reset_reason={:?}", esp_hal::system::reset_reason());
+
     // Boot stamp: which build is running. Mirrored into the diag ring so the
     // first MQTT connect publishes it to `access/<id>/log`.
     crate::blog!(
@@ -110,6 +120,22 @@ async fn main(spawner: Spawner) -> ! {
         env!("CARGO_PKG_VERSION"),
         env!("KEYGATE_GIT_SHA")
     );
+
+    // Main-stack headroom: esp-rtos runs the entire app (this main task and
+    // everything it awaits) on the linker `.stack`, whose size is whatever
+    // dram_seg has left after .data/.bss. ef9a05d shipped with 3,756 B and
+    // panicked on the DBREAK stack-guard watchpoint at the first probation
+    // flash op (boot loop at the door). This line makes the size visible on
+    // every boot — serial AND the diag ring/MQTT flush — so a future squeeze
+    // is caught in the first bench capture, not at the door.
+    unsafe extern "C" {
+        static _stack_start_cpu0: u8;
+        static _stack_end_cpu0: u8;
+    }
+    let main_stack_bytes = unsafe {
+        (&raw const _stack_start_cpu0 as usize) - (&raw const _stack_end_cpu0 as usize)
+    };
+    crate::blog!("main stack: {} B", main_stack_bytes);
 
     // 1. Initialize heap allocator (72 KiB).
     esp_alloc::heap_allocator!(size: 72 * 1024);
@@ -131,19 +157,15 @@ async fn main(spawner: Spawner) -> ! {
     *BOOT_INFO.lock().await = Some(boot);
 
     if ota_probation::should_rollback(&boot.state) {
-        esp_println::println!("[boot] probation failed — initiating rollback to previous slot");
         crate::blog!("probation failed — rolling back");
         if let Err(()) = ota::write_rollback(&mut early_flash, boot.max_seq, boot.booted_slot).await {
-            esp_println::println!("[boot] rollback write failed — retrying next boot");
             crate::blog!("rollback write failed — retrying next boot");
         } else {
             esp_hal::system::software_reset();
         }
     } else if let ota_probation::MarkerState::Pending { attempts } = boot.state {
-        esp_println::println!("[boot] probation pending — attempt {}/3", attempts + 1);
         crate::blog!("probation pending — attempt {}/3", attempts + 1);
         if let Err(()) = ota::record_attempt(&mut early_flash).await {
-            esp_println::println!("[boot] record attempt failed — deadline path will re-record");
             crate::blog!("probation record attempt failed");
         }
     }
@@ -169,6 +191,23 @@ async fn main(spawner: Spawner) -> ! {
     let setup = board::setup(peripherals).await;
     ota::init_flash(setup.flash).await;
 
+    // Boot assertion: keygate partition geometry check (D1 / Plan task 8).
+    // Total flash capacity on ESP32/C6 modules is at least 4 MB (0x400000).
+    const TOTAL_FLASH_SIZE: u32 = 4 * 1024 * 1024;
+    if !keygate_store::boot_assert_geometry(TOTAL_FLASH_SIZE) {
+        crate::blog!("store geometry mismatch");
+    } else {
+        match keygate_store::KeygateStore::init(keygate_store::PacedFlashAdapter) {
+            Ok(store) => {
+                crate::blog!("store initialized status:{:?}", store.boot_status());
+                *node::STORE.lock().await = Some(store);
+            }
+            Err(e) => {
+                crate::blog!("store init error");
+            }
+        }
+    }
+
     #[cfg(feature = "bench-wedge")]
     crate::rwdt_diag("after-board-setup(post-esp_rtos-start)");
 
@@ -190,7 +229,6 @@ async fn main(spawner: Spawner) -> ! {
         let t0 = Instant::now();
         Timer::after(Duration::from_millis(1000)).await;
         let dt_ms = (Instant::now() - t0).as_millis();
-        esp_println::println!("[probe] Timer::after(1000ms) measured {} ms", dt_ms);
         crate::blog!("[probe] timer sanity: 1000 ms wait measured {} ms", dt_ms);
     }
 

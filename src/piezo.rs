@@ -50,6 +50,14 @@ pub enum BeepEvent {
     /// PN532 failed to initialize — the reader is dead and the node is
     /// not guarding the door. Repeated periodically while absent.
     NfcDown,
+    /// Connectivity alarm: Wi-Fi lost > 60s (single low tone: 1200 Hz 80 ms).
+    AlarmWifi,
+    /// Connectivity alarm: Broker down > 120s (double tone: 900 Hz 80 ms).
+    AlarmBroker,
+    /// A doorbell card was recognised and the ring was sent to the bell
+    /// ("shave and a haircut" knock on the piezo, so the visitor outside
+    /// hears that it worked).
+    BellRung,
 }
 
 /// A single tone: `(frequency_hz, on_ms)`.
@@ -361,6 +369,27 @@ pub const PATTERN_TABLE: &[(BeepEvent, &[Tone])] = &[
         BeepEvent::NfcDown,
         &[(900, 180), (900, 180), (900, 180)],
     ),
+    // Connectivity alarms (F-fix-c):
+    // Wifi alarm: single low 1200 Hz 80 ms tone.
+    (BeepEvent::AlarmWifi, &[(1200, 80)]),
+    // Broker alarm: double 900 Hz 80 ms tone (separated by TONE_GAP_MS).
+    (BeepEvent::AlarmBroker, &[(900, 80), (900, 80)]),
+    // Doorbell confirmation: "shave and a haircut — two bits" knocked on
+    // one note (E7), mirroring the CSV the bell itself plays. Four shorts,
+    // two for "and a hair", the held "cut", then the "two bits" answer
+    // (TONE_GAP_MS stands in for the rest).
+    (
+        BeepEvent::BellRung,
+        &[
+            (2637, 100),
+            (2637, 60),
+            (2637, 60),
+            (2637, 100),
+            (2637, 100),
+            (2637, 120),
+            (2637, 240),
+        ],
+    ),
 ];
 
 /// Look up the feedback pattern for `event`.
@@ -555,6 +584,16 @@ mod embedded {
                                 }
                                 break 'melody;
                             }
+                            BeepEvent::BellRung => {
+                                // A doorbell card has nothing to announce
+                                // by UID melody: cut it, play the ring
+                                // confirmation, return to idle.
+                                tone.stop();
+                                println!("[piezo] play BellRung (immediate)");
+                                crate::blog!("[piezo] play BellRung (immediate)");
+                                play_pattern(&mut tone, pattern_for(event)).await;
+                                break 'melody;
+                            }
                             _ => {
                                 let pattern = pattern_for(event);
                                 if !pattern.is_empty() {
@@ -674,7 +713,7 @@ pub use embedded::{PIEZO_CHANNEL, PiezoReceiver, PiezoSender, run};
 mod tests {
     use super::*;
 
-    const ALL_EVENTS: [BeepEvent; 10] = [
+    const ALL_EVENTS: [BeepEvent; 13] = [
         BeepEvent::TagDetected,
         BeepEvent::AuthSent,
         BeepEvent::Granted,
@@ -685,6 +724,9 @@ mod tests {
         BeepEvent::ProvisionFail,
         BeepEvent::Boot,
         BeepEvent::NfcDown,
+        BeepEvent::AlarmWifi,
+        BeepEvent::AlarmBroker,
+        BeepEvent::BellRung,
     ];
 
     #[test]

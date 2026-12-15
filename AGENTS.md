@@ -31,6 +31,7 @@
 - **MQTT Cmd Topic:** Listen for door commands on `access/<device_id>/cmd`.
 - **MQTT Presence Topic:** Retained LWT offline and online on `access/<device_id>/presence`.
 - **Logging:** Runtime diagnostics `blog!` lines stream LIVE to `access/<device_id>/log` (QoS0, drop-on-full) while MQTT is connected, and the 64-line diag ring re-flushes (up to 12 lines) at every (re)connect for pre-connect coverage. Serial keeps ALL `println!` output unchanged. Never convert loop-rate lines (>~1 Hz, e.g. `[mqtt-cycle]`, `[mqtt] rx`, APDU/spy hex traces) to `blog!`.
+- **MQTT Bell Topic (2026-12-14):** A doorbell card (any default-key MIFARE Classic / Ultralight whose text is `BELL`, as NDEF Text record or raw block ASCII — matched case-insensitively as a whole word) makes the reader publish `bell` (QoS 1) with the shave-and-a-haircut CSV; the relay is never touched and no verifier round-trip is involved. Constants and matching live in `src/bell.rs` (pure, host-tested). The reader principal needs `publish bell` in the broker ACL — with `deny_action = ignore` a missing rule is a silent drop (`bell: rang` still logs). MIFARE Classic authentication uses the **last four** UID bytes on 7-byte cards (NXP AN10927 §3.2.5); never "fix" it back to the first four.
 
 # Resources
 
@@ -94,7 +95,7 @@ regression signal, not noise:
   granularity) → TCP+CONNACK+subscribes ≈ 0.15 s → bugle on the next ≤500 ms
   piezo tick. (Pre-scan builds booted in ~3 s; scan + floor buy a
   deterministic strongest-BSSID pick and cost ~2.5 s — accepted.)
-- **`[pump hb]` every 30 s** (time-based, wall-clock gated). Heartbeats
+- **`[pump hb]` every 60 s** (time-based, wall-clock gated; reduced 30 s → 60 s in unified diagnostics D6). Heartbeats
   stopping while the broker logs `keepalive_timeout` = executor starvation
   or the pump is not being polled — that is a bug, not Wi-Fi.
 - **Stable session: zero drops.** Pinned to the strongest AP (~-51 dBm at
@@ -111,3 +112,5 @@ regression signal, not noise:
   connect took the session over (reconnect churn). `tcp_closed` = real link
   loss. Trace lives at `/var/log/emqx/trace_keygate1.log` on 10.7.1.106
   (`emqx ctl trace list`).
+- **OTA pushes are confirmed by `keygate/v2/{id}/hello` `git_sha`**, never by the `fw git:` boot banner: the reconnect flush is the last 12 ring lines and the banner is outside it (2026-12-15: the front door was flashed three times because `ota-push.py` waited for a banner that never reached MQTT; every blind retry erases the other OTA slot, i.e. the rollback image, and reboots the door). Name images `<device>-<sha>.bin` so the script knows the expected sha; `scripts/ota-push-selftest.sh` covers the script against `scripts/ota-fake-device.py`.
+- **An aborted OTA stream self-heals**: with no chunks for `RX_TIMEOUT_MS` the device logs `ota: RX timeout — aborting` and resumes heartbeat-gated work (probation confirm, presence refresh, outbox flush). While a transfer is active those are paused — a device left mid-transfer after a probation-pending boot cannot confirm until the transfer ends.

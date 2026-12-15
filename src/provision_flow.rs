@@ -525,4 +525,16 @@ mod tests {
         );
         assert!(m.state.is_idle());
     }
+
+    #[test]
+    fn tap_on_expired_armed_window_returns_lapse_silent() {
+        let mut m = ProvMachine::new();
+        let _ = m.on_job(JOB_WILDCARD, 0, 90);
+        assert!(matches!(m.state, ProvState::Armed(_)));
+        // At t=90_000 (expired), a tap arrives:
+        let uid = [0x04, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc];
+        let action = m.on_tap(uid, 90_000, 15);
+        assert_eq!(action, ProvAction::LapseSilent);
+        assert!(m.state.is_idle());
+    }
 }

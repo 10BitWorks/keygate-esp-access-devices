@@ -79,6 +79,40 @@ channel). Patterns (`freq Hz × ms`, gap-separated for multi-tone):
 | Provision OK | 2600/3200/4000 × 120 | ascending triple |
 | Provision failed | 3500/2600/2000 × 150 | descending triple |
 | Boot complete | 2600 × 60 | single chirp |
+| Doorbell card rung | 2637 × 100, 60, 60, 100, 100, 120, 240 | "shave and a haircut" knock |
+
+### Doorbell Card (`bell`)
+
+There is no doorbell button outside. A plain card whose text says **BELL**
+rings the shop doorbell when tapped on the reader:
+
+- **Card:** any default-key MIFARE Classic 1K/4K (or Ultralight/NTAG21x)
+  holding the text `BELL` either as an NDEF Text record (NFC Tools / NXP
+  TagWriter) or as raw ASCII in a data block (MIFARE Classic Tool). Matched
+  case-insensitively as a whole word — `bell`, ` Bell ` work; `DOORBELL`
+  does not. No enrollment, no roster row: the text *is* the card.
+- **Flow:** non-DNA tap → the reader scans the card's sectors with the
+  default keys (≤ 1.5 s, no retries) → on a match it publishes to MQTT
+  topic `bell` (QoS 1). Once the broker acknowledges, the piezo plays the
+  knock pattern above so the visitor hears the acknowledgement; a ring that
+  was dropped or failed plays the denied jingle instead. Nothing is sent to
+  the verifier beyond the usual non-DNA tap record; the relay is never
+  touched.
+- **Bell side:** `10BitWorks/BELL` (ESP8266) subscribes to `bell` and plays
+  a CSV of milliseconds as ring, pause, ring, pause … — the payload is
+  `200,250,100,150,100,150,200,500,200,300,250,350,400,500` ("shave and a
+  haircut — two bits").
+- **Broker:** the reader's principal needs `publish` on `bell` (EMQX
+  built-in-database rule). With `deny_action = ignore` a missing rule is a
+  silent drop: the log says `bell: rang` but nothing sounds — check the ACL
+  first. Gate-role readers get the rule from `emqx-device`.
+- **Limits:** one ring per 5 s per reader; a ring request older than 3 s
+  (broker was down) is dropped rather than played late. Logic lives in
+  `src/bell.rs` (pure, host-tested); card I/O in `node.rs`.
+
+MIFARE Classic note: authentication uses the **last four** UID bytes on
+7-byte-UID cards (NXP AN10927 §3.2.5), which is what the common 7-byte
+"Classic 1K" compat cards carry.
 
 ### Tap-to-Enroll Provisioning (writer-role nodes)
 
@@ -119,7 +153,7 @@ Configuration is injected at compile-time via `env!` and `option_env!`.
 | `MQTT_PASSWORD` | **Mandatory** | - | MQTT authentication password |
 | `MQTT_HOST` | Optional | `10.7.1.106` | MQTT broker hostname or IP |
 | `MQTT_PORT` | Optional | `1883` | MQTT broker port |
-| `DEVICE_ID` | Optional | `keygate1` | Device identifier for MQTT topic paths |
+| `DEVICE_ID` | Optional | `keygate1` | Device identifier for MQTT topic paths (planned rename to `keygate-frontdoor` in progress; historical keygate1↔keygate2 flip is why identity discipline matters) |
 | `RELAY_ACTIVE_LOW` | Optional | `true` | Toggle relay active-low polarity |
 
 ## Continuous Integration (CI)
@@ -235,6 +269,46 @@ the result dialog; see `docs/PN532-SPI-NOTES.md` for the underlying context.
 ```bash
 ./scripts/f3-drill.sh    # env: EMQX_BROKER, DOOR_DEVICE_ID, DRILL_WINDOW, DRILL_LOG
 ```
+
+### Identity Discipline & OTA Push Guard
+
+Production device identity is `keygate-frontdoor` (currently undergoing a planned rename from `keygate1`; the historical keygate1↔keygate2 flip is why identity discipline matters).
+Any future test or bench build (C6 or otherwise) **must not** reuse a production `DEVICE_ID`.
+
+To enforce this, `scripts/ota-push.py` includes a pre-network push guard that rejects any push targeting a registered production ID (`keygate1`, `keygate-frontdoor`) unless `--prod` is explicitly supplied:
+
+```bash
+# Pushing to production target requires explicit authorization:
+scripts/ota-push.py <image.bin> keygate1 10.7.1.106 --prod
+scripts/ota-push.py <image.bin> keygate-frontdoor 10.7.1.106 --prod
+```
+
+**How a push is confirmed (2026-12-15):** an attempt succeeds when a
+`keygate/v2/{id}/hello` published *after* `ota/end` reports the pushed
+build's `git_sha` — taken from `--sha`, or from a `<device>-<sha>.bin`
+filename. Name images that way (`keygate-frontdoor-4917430.bin`). The
+`fw git:` boot banner on `access/{id}/log` is still accepted if seen, but
+do not rely on it: the reconnect flush carries only the last 12 ring lines
+and the banner has fallen outside them. The 2026-12-15 front-door push was
+confirmed three times over by hellos the script never looked at, so it
+"retried" at slower paces — each retry re-flashes the other OTA slot and
+reboots the door, and leaves no rollback image. Now:
+
+- `ota: verify FAILED` on the log topic → the device kept its build; retry
+  at the next pace (and wait for that attempt's own erase-complete).
+- A hello with a *different* sha after `ota/end` → the device came back on
+  another build; stop with exit code 4, never retry.
+- Output is line-buffered, so a killed run keeps its log.
+
+Regression-test the script without hardware (needs a broker; run where the
+fake device may publish on `access/<id>/ota/*`, i.e. the broker host):
+
+```bash
+scripts/ota-push-selftest.sh     # fake node "oc-test-dev", 11 checks
+```
+
+`scripts/ota-fake-device.py` is the device side of that test and refuses to
+emulate a production id.
 
 ### One-Time Xtensa Toolchain Bootstrap
 
