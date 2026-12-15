@@ -18,8 +18,15 @@
 //!   record offset +44: only the commit byte flips 1->0 (flash-legal).
 //!   Capacity: 148 KiB / 48 B = 3,157 records (~3,000 taps).
 //!   FULL => circular overwrite of oldest + seq-gap flag surfaced.
-//! - 8 KiB: Scratch Region (offset 0x3E000..0x40000).
-//!   Used during compaction if necessary.
+//! - 8 KiB: Sequence-mark Region (offset 0x3E000..0x40000, 2 sectors).
+//!   Append-only log of `magic u32 (0x4B475153) | seq u64 | crc32 u32` (16 B)
+//!   holding the tap-sequence high-water mark. `next_tap_seq` used to be
+//!   derived from the highest record present at boot, so a compaction that
+//!   emptied the outbox restarted the numbering at 1 and reused tap_ids the
+//!   verifier had already answered (2026-12-15: the front door replayed a
+//!   `granted` from 2026-10-31 and opened). Marks are appended into one
+//!   sector and rotated to the other when it fills, so a torn write costs one
+//!   mark and the number only ever moves forward.
 //!
 //! # Safety & Pacing Invariant (R5, R9)
 //! On target, all flash access is paced through `flash_dev`.
@@ -55,6 +62,14 @@ pub const OUTBOX_SIZE: u32 = 148 * 1024; // 148 KiB (37 sectors)
 pub const SCRATCH_OFFSET: u32 = OUTBOX_OFFSET + OUTBOX_SIZE; // 0x3E000
 pub const SCRATCH_SIZE: u32 = 8 * 1024; // 8 KiB (2 sectors)
 
+/// Tap-sequence high-water-mark log (occupies the scratch region).
+pub const SEQ_MARK_OFFSET: u32 = SCRATCH_OFFSET; // 0x3E000
+pub const SEQ_MARK_MAGIC: u32 = 0x4B47_5153; // "KGSQ" in ASCII
+/// `magic u32 | seq u64 | crc32 u32` — 16 B keeps every slot 4-byte aligned.
+pub const SEQ_MARK_SIZE: u32 = 16;
+pub const SEQ_MARK_SECTORS: u32 = SCRATCH_SIZE / SECTOR_SIZE; // 2
+pub const SEQ_MARK_SLOTS_PER_SECTOR: u32 = SECTOR_SIZE / SEQ_MARK_SIZE; // 256
+
 /// Magic constant for the partition header.
 pub const HEADER_MAGIC: u32 = 0x4B47_5354; // "KGST" in ASCII
 /// Header format version.
@@ -81,6 +96,34 @@ pub fn crc32(data: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+/// Persistent tap-sequence high-water mark (16 B on flash).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeqMark {
+    pub seq: u64,
+}
+
+impl SeqMark {
+    pub fn encode(&self, buf: &mut [u8; SEQ_MARK_SIZE as usize]) {
+        buf[0..4].copy_from_slice(&SEQ_MARK_MAGIC.to_le_bytes());
+        buf[4..12].copy_from_slice(&self.seq.to_le_bytes());
+        let crc = crc32(&buf[0..12]);
+        buf[12..16].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// Decode a mark; `None` for erased or torn slots (CRC mismatch).
+    pub fn decode(buf: &[u8; SEQ_MARK_SIZE as usize]) -> Option<Self> {
+        if u32::from_le_bytes(buf[0..4].try_into().unwrap()) != SEQ_MARK_MAGIC {
+            return None;
+        }
+        let seq = u64::from_le_bytes(buf[4..12].try_into().unwrap());
+        let stored_crc = u32::from_le_bytes(buf[12..16].try_into().unwrap());
+        if stored_crc != crc32(&buf[0..12]) {
+            return None;
+        }
+        Some(Self { seq })
+    }
 }
 
 /// Abstract flash storage trait matching embedded-storage for paced access.
@@ -378,6 +421,8 @@ pub struct KeygateStore<F: RawFlash> {
     outbox_count: usize,
     outbox_acked_up_to: u64,
     seq_gap_flag: bool,
+    seq_mark_sector: u32,
+    seq_mark_slot: u32,
     uncommissioned: bool,
     boot_status: BootRecoveryStatus,
 }
@@ -400,6 +445,8 @@ impl<F: RawFlash> KeygateStore<F> {
                 outbox_count: 0,
                 outbox_acked_up_to: 0,
                 seq_gap_flag: false,
+                seq_mark_sector: 0,
+                seq_mark_slot: 0,
                 uncommissioned: true,
                 boot_status: BootRecoveryStatus::GeometryMismatch,
             });
@@ -421,6 +468,8 @@ impl<F: RawFlash> KeygateStore<F> {
                 outbox_count: 0,
                 outbox_acked_up_to: 0,
                 seq_gap_flag: false,
+                seq_mark_sector: 0,
+                seq_mark_slot: 0,
                 uncommissioned: true,
                 boot_status: BootRecoveryStatus::FreshInitialized,
             };
@@ -447,6 +496,8 @@ impl<F: RawFlash> KeygateStore<F> {
                     outbox_count: 0,
                     outbox_acked_up_to: 0,
                     seq_gap_flag: false,
+                    seq_mark_sector: 0,
+                    seq_mark_slot: 0,
                     uncommissioned: true,
                     boot_status: BootRecoveryStatus::HeaderCorruptReinitialized,
                 };
@@ -464,12 +515,25 @@ impl<F: RawFlash> KeygateStore<F> {
             outbox_count: 0,
             outbox_acked_up_to: 0,
             seq_gap_flag: false,
+            seq_mark_sector: 0,
+            seq_mark_slot: 0,
             uncommissioned,
             boot_status,
         };
 
         // Scan outbox log
         store.scan_outbox()?;
+
+        // A compacted (empty) outbox used to restart numbering at 1, reusing
+        // tap_ids the verifier had already answered — and it replies to a
+        // repeated tap_id with the stored verdict (2026-12-15: the front door
+        // replayed a `granted` from 2026-10-31 and opened the latch). The
+        // high-water mark keeps the sequence monotonic across compaction and
+        // reboot.
+        let mark = store.scan_seq_mark()?;
+        if mark >= store.next_tap_seq {
+            store.next_tap_seq = mark + 1;
+        }
 
         Ok(store)
     }
@@ -616,6 +680,99 @@ impl<F: RawFlash> KeygateStore<F> {
         Ok(())
     }
 
+    /// Find the newest valid sequence mark and the slot the next one goes into.
+    ///
+    /// Returns the highest `seq` found (0 when the log is empty). Torn slots
+    /// fail their CRC and are skipped; that is why marks are appended inside a
+    /// sector instead of erased and rewritten in place.
+    fn scan_seq_mark(&mut self) -> Result<u64, F::Error> {
+        let mut best_seq = 0u64;
+        let mut best: Option<(u32, u32)> = None;
+        let mut buf = [0u8; SEQ_MARK_SIZE as usize];
+
+        for sector in 0..SEQ_MARK_SECTORS {
+            for slot in 0..SEQ_MARK_SLOTS_PER_SECTOR {
+                let off = SEQ_MARK_OFFSET + sector * SECTOR_SIZE + slot * SEQ_MARK_SIZE;
+                self.flash.read(off, &mut buf)?;
+                if let Some(mark) = SeqMark::decode(&buf) {
+                    if mark.seq >= best_seq {
+                        best_seq = mark.seq;
+                        best = Some((sector, slot));
+                    }
+                }
+            }
+        }
+
+        match best {
+            Some((sector, slot)) => {
+                // Skip past anything that is not erased: a torn write leaves a
+                // dirty slot whose CRC fails, and NOR flash cannot be written
+                // over it (1->0 only), so the next mark goes to the first
+                // erased slot instead.
+                let mut next = slot + 1;
+                let mut buf = [0u8; SEQ_MARK_SIZE as usize];
+                while next < SEQ_MARK_SLOTS_PER_SECTOR {
+                    let off = SEQ_MARK_OFFSET + sector * SECTOR_SIZE + next * SEQ_MARK_SIZE;
+                    self.flash.read(off, &mut buf)?;
+                    if buf.iter().all(|&b| b == 0xFF) {
+                        break;
+                    }
+                    next += 1;
+                }
+
+                if next >= SEQ_MARK_SLOTS_PER_SECTOR {
+                    // Sector exhausted: continue in the other one.
+                    let other = (sector + 1) % SEQ_MARK_SECTORS;
+                    self.flash
+                        .erase_sector(SEQ_MARK_OFFSET + other * SECTOR_SIZE)?;
+                    self.seq_mark_sector = other;
+                    self.seq_mark_slot = 0;
+                } else {
+                    self.seq_mark_sector = sector;
+                    self.seq_mark_slot = next;
+                }
+            }
+            None => {
+                // No usable mark: start a clean log, so a partially written or
+                // foreign sector cannot block the next append (NOR bits only
+                // clear, so writing into dirty slots would silently corrupt).
+                for sector in 0..SEQ_MARK_SECTORS {
+                    self.flash
+                        .erase_sector(SEQ_MARK_OFFSET + sector * SECTOR_SIZE)?;
+                }
+                self.seq_mark_sector = 0;
+                self.seq_mark_slot = 0;
+            }
+        }
+
+        Ok(best_seq)
+    }
+
+    /// Persist `seq` as the next tap-sequence high-water mark.
+    ///
+    /// Appends a 16-byte record to the current sector; when that sector is full
+    /// the other sector is erased and the log continues there. Power loss mid
+    /// write leaves a record that fails its CRC, so the previous mark still
+    /// answers and the number can only move forward.
+    fn write_seq_mark(&mut self, seq: u64) -> Result<(), F::Error> {
+        if self.seq_mark_slot >= SEQ_MARK_SLOTS_PER_SECTOR {
+            let next_sector = (self.seq_mark_sector + 1) % SEQ_MARK_SECTORS;
+            self.flash
+                .erase_sector(SEQ_MARK_OFFSET + next_sector * SECTOR_SIZE)?;
+            self.seq_mark_sector = next_sector;
+            self.seq_mark_slot = 0;
+        }
+
+        let off =
+            SEQ_MARK_OFFSET + self.seq_mark_sector * SECTOR_SIZE + self.seq_mark_slot * SEQ_MARK_SIZE;
+        let mut buf = [0u8; SEQ_MARK_SIZE as usize];
+        SeqMark { seq }.encode(&mut buf);
+        self.flash.write(off, &buf)?;
+        self.seq_mark_slot += 1;
+
+        Ok(())
+    }
+
     /// Append a tap outbox record to the write-ahead log.
     ///
     /// Steps:
@@ -660,6 +817,13 @@ impl<F: RawFlash> KeygateStore<F> {
             // Full: circular overwrite oldest
             self.seq_gap_flag = true;
         }
+
+        // 3. Persist the high-water mark (the id just used). Best-effort: the
+        //    record above is already committed, and a failed mark write must
+        //    not fail the tap (the boot scan still finds the record). Without
+        //    it, a later compaction that empties the outbox would restart
+        //    numbering and reuse ids.
+        let _ = self.write_seq_mark(tap_seq);
 
         Ok(tap_seq)
     }
@@ -1130,7 +1294,9 @@ mod tests {
         }
         // Valid records before corruption are retained
         assert_eq!(reloaded.outbox_count(), 2);
-        assert_eq!(reloaded.next_tap_seq(), 3);
+        // The sequence mark outranks the truncated tail: numbering continues
+        // past the last id ever issued, so a replay can never collide.
+        assert_eq!(reloaded.next_tap_seq(), 4);
     }
 
     #[test]
@@ -1405,5 +1571,77 @@ mod tests {
         let decoded = OutboxRecord::decode(&buf).expect("committed record decodes");
         assert_eq!(decoded.tap_seq, 7);
         assert_eq!(&decoded.payload[..decoded.payload_len], b"payload");
+    }
+
+    /// 2026-12-15, front door: after an OTA reboot the reader appended
+    /// `keygate-frontdoor:23`, an id a tap from 2026-10-31 already owned. The
+    /// verifier answered with that old tap's `granted` and opened the latch.
+    /// Root cause: `next_tap_seq` was derived from the highest record present
+    /// at boot, so an outbox emptied by compaction restarted at 1.
+    #[test]
+    fn test_tap_seq_survives_compaction_and_reboot() {
+        let flash = MockFlash::new(KEYGATE_SIZE as usize);
+        let mut store = KeygateStore::init(flash).expect("init");
+
+        store.append_record(1, b"tap 1").unwrap();
+        store.append_record(1, b"tap 2").unwrap();
+        store.append_record(1, b"tap 3").unwrap();
+        store.ack_up_to(3);
+        assert!(store.compact(false).unwrap());
+        assert_eq!(store.outbox_count(), 0);
+
+        // Reboot over the same flash image: the outbox is empty, but numbering
+        // must continue.
+        let flash_image = store.flash.clone();
+        let mut store2 = KeygateStore::init(flash_image).expect("re-init");
+        assert_eq!(store2.outbox_count(), 0);
+        assert_eq!(store2.next_tap_seq(), 4);
+        assert_eq!(store2.append_record(1, b"tap 4").unwrap(), 4);
+    }
+
+    /// Marks are appended into one sector and rotated to the other when it
+    /// fills; the newest one must survive the rotation and a reboot.
+    #[test]
+    fn test_seq_mark_rotates_sectors_and_stays_monotonic() {
+        let flash = MockFlash::new(KEYGATE_SIZE as usize);
+        let mut store = KeygateStore::init(flash).expect("init");
+
+        let taps = SEQ_MARK_SLOTS_PER_SECTOR + 10;
+        for _ in 0..taps {
+            store.append_record(1, b"t").unwrap();
+        }
+        assert_eq!(store.seq_mark_sector, 1, "rotated into the second sector");
+        let expected_next = store.next_tap_seq();
+
+        store.ack_up_to(u64::MAX);
+        store.compact(false).unwrap();
+        assert_eq!(store.outbox_count(), 0);
+
+        let flash_image = store.flash.clone();
+        let mut store2 = KeygateStore::init(flash_image).expect("re-init");
+        assert_eq!(store2.next_tap_seq(), expected_next);
+        assert_eq!(store2.seq_mark_sector, 1);
+        assert_eq!(store2.seq_mark_slot, 10);
+    }
+
+    /// A torn mark (CRC mismatch) is skipped, and the previous mark still
+    /// answers; the erased slot is reused by the next append.
+    #[test]
+    fn test_torn_seq_mark_is_skipped() {
+        let flash = MockFlash::new(KEYGATE_SIZE as usize);
+        let mut store = KeygateStore::init(flash).expect("init");
+        store.append_record(1, b"a").unwrap();
+        store.append_record(1, b"b").unwrap();
+
+        // Corrupt the newest mark slot (slot 1) in place.
+        let off = SEQ_MARK_OFFSET + SEQ_MARK_SIZE;
+        store.flash.data[off as usize + 5] ^= 0x01;
+
+        let flash_image = store.flash.clone();
+        let mut store2 = KeygateStore::init(flash_image).expect("re-init");
+        // Mark 1 is still valid ("next seq 2"); the record scan sees tap 2, so
+        // numbering resumes at 3 and no id is reused.
+        assert_eq!(store2.next_tap_seq(), 3);
+        assert_eq!(store2.seq_mark_slot, 2);
     }
 }
