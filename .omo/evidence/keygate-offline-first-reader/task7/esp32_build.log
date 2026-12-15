@@ -1,0 +1,301 @@
+   Compiling keygate-esp-access-devices v0.1.0 (/home/adroit/Projects/10BitWorks/keygate-esp-access-devices)
+warning: unreachable pattern
+  --> src/diag.rs:60:13
+   |
+56 |             Err(TrySendError::Full(_)) => {
+   |             -------------------------- matches all the relevant values
+...
+60 |             Err(_) => {}
+   |             ^^^^^^ no value can reach this
+   |
+   = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+  --> src/provision/crypto.rs:32:13
+   |
+32 |         let mut block = GenericArray::from_mut_slice(chunk);
+   |             ----^^^^^
+   |             |
+   |             help: remove this `mut`
+   |
+   = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+  --> src/provision/crypto.rs:45:13
+   |
+45 |         let mut block = GenericArray::from_mut_slice(chunk);
+   |             ----^^^^^
+   |             |
+   |             help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/provision/crypto.rs:57:9
+   |
+57 |     let mut b = GenericArray::from_mut_slice(block);
+   |         ----^
+   |         |
+   |         help: remove this `mut`
+
+warning: function `pop` is never used
+  --> src/diag.rs:65:12
+   |
+65 |     pub fn pop() -> Option<heapless::String<LOG_LINE_MAX>> {
+   |            ^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `RECONNECT_TICKS` is never used
+   --> src/piezo.rs:312:7
+    |
+312 | const RECONNECT_TICKS: u32 = 15;
+    |       ^^^^^^^^^^^^^^^
+
+warning: function `play_pattern_seamless` is never used
+   --> src/piezo.rs:450:14
+    |
+450 |     async fn play_pattern_seamless<T: ToneDriver>(tone: &mut T, pattern: &[Tone]) {
+    |              ^^^^^^^^^^^^^^^^^^^^^
+
+warning: `keygate-esp-access-devices` (lib) generated 7 warnings (run `cargo fix --lib -p keygate-esp-access-devices` to apply 3 suggestions)
+error[E0425]: cannot find value `conn_alarm_tracker` in this scope
+   --> src/node.rs:914:33
+    |
+914 |                     let chirp = conn_alarm_tracker.tick(
+    |                                 ^^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find value `conn_alarm_tracker` in this scope
+    --> src/node.rs:1185:29
+     |
+1185 |                 let chirp = conn_alarm_tracker.tick(
+     |                             ^^^^^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find value `conn_alarm_tracker` in this scope
+    --> src/node.rs:1206:29
+     |
+1206 |                 let chirp = conn_alarm_tracker.tick(
+     |                             ^^^^^^^^^^^^^^^^^^ not found in this scope
+
+warning: unused imports: `CONTINUOUS_BROKER_DOWN_SECS`, `ConnAlarm`, `blog`, and `self`
+  --> src/node.rs:24:15
+   |
+24 |     auth_msg, blog, cmd, config,
+   |               ^^^^
+25 |     conn_alarm::{self, Chirp, ConnAlarm, CONTINUOUS_BROKER_DOWN_SECS, LAST_ONLINE_MS},
+   |                  ^^^^         ^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `sam_timeout_ms`
+   --> src/nfc.rs:311:5
+    |
+311 |     sam_timeout_ms: u32,
+    |     ^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_sam_timeout_ms`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+error[E0308]: mismatched types
+   --> src/node.rs:771:31
+    |
+770 |                     match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
+    |                           ------------------------------------------------------------------------------ this expression has type `Result<Result<core::option::Option<Op>, PubError<(), embassy_net::tcp::Error>>, TimeoutError>`
+771 |                         Ok(Ok(())) => {}
+    |                               ^^ expected `Option<Op>`, found `()`
+    |
+    = note:   expected enum `core::option::Option<Op>`
+            found unit type `()`
+
+error[E0308]: mismatched types
+   --> src/node.rs:786:27
+    |
+785 |                 match embassy_time::with_timeout(Duration::from_secs(5), session.publish(online)).await {
+    |                       --------------------------------------------------------------------------------- this expression has type `Result<Result<core::option::Option<Op>, PubError<(), embassy_net::tcp::Error>>, TimeoutError>`
+786 |                     Ok(Ok(())) => {}
+    |                           ^^ expected `Option<Op>`, found `()`
+    |
+    = note:   expected enum `core::option::Option<Op>`
+            found unit type `()`
+
+error[E0308]: mismatched types
+   --> src/node.rs:880:39
+    |
+879 | ...                   match embassy_time::with_timeout(Duration::from_secs(5), session.publish(refresh)).await {
+    |                             ---------------------------------------------------------------------------------- this expression has type `Result<Result<core::option::Option<Op>, PubError<(), embassy_net::tcp::Error>>, TimeoutError>`
+880 | ...                       Ok(Ok(())) => {}
+    |                                 ^^ expected `Option<Op>`, found `()`
+    |
+    = note:   expected enum `core::option::Option<Op>`
+            found unit type `()`
+
+error[E0599]: no variant, associated function, or constant named `AlarmWifi` found for enum `piezo::BeepEvent` in the current scope
+   --> src/node.rs:921:60
+    |
+921 | ...                   let _ = PZ.try_send(BeepEvent::AlarmWifi);
+    |                                                      ^^^^^^^^^ variant, associated function, or constant not found in `piezo::BeepEvent`
+    |
+   ::: src/piezo.rs:29:1
+    |
+ 29 | pub enum BeepEvent {
+    | ------------------ variant, associated function, or constant `AlarmWifi` not found for this enum
+
+error[E0599]: no variant, associated function, or constant named `AlarmBroker` found for enum `piezo::BeepEvent` in the current scope
+   --> src/node.rs:924:60
+    |
+924 | ...                   let _ = PZ.try_send(BeepEvent::AlarmBroker);
+    |                                                      ^^^^^^^^^^^ variant, associated function, or constant not found in `piezo::BeepEvent`
+    |
+   ::: src/piezo.rs:29:1
+    |
+ 29 | pub enum BeepEvent {
+    | ------------------ variant, associated function, or constant `AlarmBroker` not found for this enum
+
+error[E0308]: mismatched types
+   --> src/node.rs:936:35
+    |
+935 |                         match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
+    |                               ------------------------------------------------------------------------------ this expression has type `Result<Result<core::option::Option<Op>, PubError<(), embassy_net::tcp::Error>>, TimeoutError>`
+936 |                             Ok(Ok(())) => {}
+    |                                   ^^ expected `Option<Op>`, found `()`
+    |
+    = note:   expected enum `core::option::Option<Op>`
+            found unit type `()`
+
+error[E0308]: mismatched types
+   --> src/node.rs:951:35
+    |
+950 |                         match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
+    |                               ------------------------------------------------------------------------------ this expression has type `Result<Result<core::option::Option<Op>, PubError<(), embassy_net::tcp::Error>>, TimeoutError>`
+951 |                             Ok(Ok(())) => {}
+    |                                   ^^ expected `Option<Op>`, found `()`
+    |
+    = note:   expected enum `core::option::Option<Op>`
+            found unit type `()`
+
+error[E0308]: mismatched types
+   --> src/node.rs:973:35
+    |
+972 |                         match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
+    |                               ------------------------------------------------------------------------------ this expression has type `Result<Result<core::option::Option<Op>, PubError<(), embassy_net::tcp::Error>>, TimeoutError>`
+973 |                             Ok(Ok(())) => {}
+    |                                   ^^ expected `Option<Op>`, found `()`
+    |
+    = note:   expected enum `core::option::Option<Op>`
+            found unit type `()`
+
+error[E0308]: mismatched types
+   --> src/node.rs:992:35
+    |
+991 |                         match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
+    |                               ------------------------------------------------------------------------------ this expression has type `Result<Result<core::option::Option<Op>, PubError<(), embassy_net::tcp::Error>>, TimeoutError>`
+992 |                             Ok(Ok(())) => {}
+    |                                   ^^ expected `Option<Op>`, found `()`
+    |
+    = note:   expected enum `core::option::Option<Op>`
+            found unit type `()`
+
+error[E0308]: mismatched types
+    --> src/node.rs:1011:35
+     |
+1010 |                         match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
+     |                               ------------------------------------------------------------------------------ this expression has type `Result<Result<core::option::Option<Op>, PubError<(), embassy_net::tcp::Error>>, TimeoutError>`
+1011 |                             Ok(Ok(())) => {}
+     |                                   ^^ expected `Option<Op>`, found `()`
+     |
+     = note:   expected enum `core::option::Option<Op>`
+             found unit type `()`
+
+error[E0308]: mismatched types
+    --> src/node.rs:1120:55
+     |
+1119 | ...                   match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
+     |                             ------------------------------------------------------------------------------ this expression has type `Result<Result<core::option::Option<Op>, PubError<(), embassy_net::tcp::Error>>, TimeoutError>`
+1120 | ...                       Ok(Ok(())) => {}
+     |                                 ^^ expected `Option<Op>`, found `()`
+     |
+     = note:   expected enum `core::option::Option<Op>`
+             found unit type `()`
+
+error[E0308]: mismatched types
+    --> src/node.rs:1142:55
+     |
+1141 | ...                   match embassy_time::with_timeout(Duration::from_secs(5), session.publish(pkt)).await {
+     |                             ------------------------------------------------------------------------------ this expression has type `Result<Result<core::option::Option<Op>, PubError<(), embassy_net::tcp::Error>>, TimeoutError>`
+1142 | ...                       Ok(Ok(())) => {}
+     |                                 ^^ expected `Option<Op>`, found `()`
+     |
+     = note:   expected enum `core::option::Option<Op>`
+             found unit type `()`
+
+error[E0599]: no variant, associated function, or constant named `AlarmWifi` found for enum `piezo::BeepEvent` in the current scope
+    --> src/node.rs:1192:56
+     |
+1192 |                         let _ = PZ.try_send(BeepEvent::AlarmWifi);
+     |                                                        ^^^^^^^^^ variant, associated function, or constant not found in `piezo::BeepEvent`
+     |
+    ::: src/piezo.rs:29:1
+     |
+  29 | pub enum BeepEvent {
+     | ------------------ variant, associated function, or constant `AlarmWifi` not found for this enum
+
+error[E0599]: no variant, associated function, or constant named `AlarmBroker` found for enum `piezo::BeepEvent` in the current scope
+    --> src/node.rs:1195:56
+     |
+1195 |                         let _ = PZ.try_send(BeepEvent::AlarmBroker);
+     |                                                        ^^^^^^^^^^^ variant, associated function, or constant not found in `piezo::BeepEvent`
+     |
+    ::: src/piezo.rs:29:1
+     |
+  29 | pub enum BeepEvent {
+     | ------------------ variant, associated function, or constant `AlarmBroker` not found for this enum
+
+error[E0599]: no variant, associated function, or constant named `AlarmWifi` found for enum `piezo::BeepEvent` in the current scope
+    --> src/node.rs:1213:56
+     |
+1213 |                         let _ = PZ.try_send(BeepEvent::AlarmWifi);
+     |                                                        ^^^^^^^^^ variant, associated function, or constant not found in `piezo::BeepEvent`
+     |
+    ::: src/piezo.rs:29:1
+     |
+  29 | pub enum BeepEvent {
+     | ------------------ variant, associated function, or constant `AlarmWifi` not found for this enum
+
+error[E0599]: no variant, associated function, or constant named `AlarmBroker` found for enum `piezo::BeepEvent` in the current scope
+    --> src/node.rs:1216:56
+     |
+1216 |                         let _ = PZ.try_send(BeepEvent::AlarmBroker);
+     |                                                        ^^^^^^^^^^^ variant, associated function, or constant not found in `piezo::BeepEvent`
+     |
+    ::: src/piezo.rs:29:1
+     |
+  29 | pub enum BeepEvent {
+     | ------------------ variant, associated function, or constant `AlarmBroker` not found for this enum
+
+warning: variable does not need to be mutable
+   --> src/node.rs:375:9
+    |
+375 |     let mut rng = esp_hal::rng::Rng::new();
+    |         ----^^^
+    |         |
+    |         help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+   --> src/board.rs:759:20
+    |
+759 |     let ledc_reg = unsafe { &*esp_hal::peripherals::LEDC::regs() };
+    |                    ^^^^^^ unnecessary `unsafe` block
+    |
+    = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+  --> src/provision/crypto.rs:32:13
+   |
+32 |         let mut block = GenericArray::from_mut_slice(chunk);
+   |             ----^^^^^
+   |             |
+   |             help: remove this `mut`
+
+Some errors have detailed explanations: E0308, E0425, E0599.
+For more information about an error, try `rustc --explain E0308`.
+warning: `keygate-esp-access-devices` (bin "keygate-esp-access-devices") generated 8 warnings (3 duplicates)
+error: could not compile `keygate-esp-access-devices` (bin "keygate-esp-access-devices") due to 19 previous errors; 8 warnings emitted

@@ -31,8 +31,6 @@ pub enum BeepEvent {
     /// the UID melody (see [`FIELD_UID`]/[`generate_melody`]); the pattern
     /// table maps this event to silence.
     TagDetected,
-    /// An auth request was published to the broker.
-    AuthSent,
     /// Access granted.
     Granted,
     /// Access denied.
@@ -327,8 +325,6 @@ pub const PATTERN_TABLE: &[(BeepEvent, &[Tone])] = &[
     // chirp — TagDetected remains as the wake-up event that pulls the piezo
     // task out of its idle wait the moment a card lands.
     (BeepEvent::TagDetected, &[]),
-    // Auth request: silent so it does not interrupt the card's melody.
-    (BeepEvent::AuthSent, &[]),
     // Verdict: Cobalt door Pi Super Mario Bros theme opening riff
     // (E6-E6-E6-C6-E6-G6). Deferred until card removal so it never steps on the melody.
     (
@@ -713,9 +709,8 @@ pub use embedded::{PIEZO_CHANNEL, PiezoReceiver, PiezoSender, run};
 mod tests {
     use super::*;
 
-    const ALL_EVENTS: [BeepEvent; 13] = [
+    const ALL_EVENTS: [BeepEvent; 12] = [
         BeepEvent::TagDetected,
-        BeepEvent::AuthSent,
         BeepEvent::Granted,
         BeepEvent::Denied,
         BeepEvent::RelayPulse,
@@ -733,9 +728,9 @@ mod tests {
     fn pattern_table_is_well_formed() {
         assert!(!PATTERN_TABLE.is_empty(), "pattern table must not be empty");
         for (event, tones) in PATTERN_TABLE {
-            // TagDetected and AuthSent are silent so as not to interrupt
+            // TagDetected is silent so as not to interrupt
             // the in-field card melody.
-            if *event == BeepEvent::TagDetected || *event == BeepEvent::AuthSent {
+            if *event == BeepEvent::TagDetected {
                 assert!(tones.is_empty(), "{event:?} must stay silent");
                 continue;
             }
@@ -761,8 +756,8 @@ mod tests {
             "table has one entry per event"
         );
         for event in ALL_EVENTS {
-            if event == BeepEvent::TagDetected || event == BeepEvent::AuthSent {
-                continue; // silent wake / silent auth
+            if event == BeepEvent::TagDetected {
+                continue; // silent wake
             }
             assert!(
                 !pattern_for(event).is_empty(),

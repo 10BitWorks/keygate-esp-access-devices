@@ -16,7 +16,6 @@ use esp_hal::clock::CpuClock;
 
 #[macro_use]
 mod diag;
-mod auth_msg;
 mod bell;
 mod board;
 mod cmd;

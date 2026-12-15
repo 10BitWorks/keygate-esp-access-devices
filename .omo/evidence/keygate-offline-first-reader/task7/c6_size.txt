@@ -1,0 +1,2 @@
+   text	   data	    bss	    dec	    hex	filename
+1044224	  16708	 122848	1183780	 121024	target/riscv32imac-unknown-none-elf/release/keygate-esp-access-devices
