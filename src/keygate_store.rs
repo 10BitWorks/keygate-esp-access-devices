@@ -855,6 +855,22 @@ impl<F: RawFlash> KeygateStore<F> {
         }
     }
 
+    /// Raise the sequence high-water mark to at least `floor`.
+    ///
+    /// The verifier reports the highest tap sequence it has ever recorded for
+    /// this device. A reader whose numbering restarted (partition re-init,
+    /// compaction before the mark log existed) is behind that history, so every
+    /// tap collides with an old id. Jumping past the floor ends the collisions
+    /// for good, and the jump is persisted like any other mark.
+    pub fn set_seq_floor(&mut self, floor: u64) -> Result<bool, F::Error> {
+        if floor < self.next_tap_seq {
+            return Ok(false);
+        }
+        self.next_tap_seq = floor + 1;
+        self.write_seq_mark(floor)?;
+        Ok(true)
+    }
+
     /// Write a new roster snapshot to the INACTIVE buffer and atomically flip header.
     ///
     /// Roster snapshot layout (all writes 4-byte aligned):
@@ -1643,5 +1659,31 @@ mod tests {
         // numbering resumes at 3 and no id is reused.
         assert_eq!(store2.next_tap_seq(), 3);
         assert_eq!(store2.seq_mark_slot, 2);
+    }
+
+    /// A reader that restarted its numbering is behind the ids the verifier
+    /// already holds, so every tap collides with old history (2026-12-15: the
+    /// door was at 28 while the verifier had 1110). The ack's `seq_floor` must
+    /// lift the counter past that range, persist the lift, and never move it
+    /// backwards.
+    #[test]
+    fn test_seq_floor_lifts_and_persists_only_forward() {
+        let flash = MockFlash::new(KEYGATE_SIZE as usize);
+        let mut store = KeygateStore::init(flash).expect("init");
+        store.append_record(1, b"tap").unwrap();
+        assert_eq!(store.next_tap_seq(), 2);
+
+        // A floor below the current position is ignored.
+        assert!(!store.set_seq_floor(1).unwrap());
+        assert_eq!(store.next_tap_seq(), 2);
+
+        // A floor above it lifts numbering past the verifier's history.
+        assert!(store.set_seq_floor(1110).unwrap());
+        assert_eq!(store.next_tap_seq(), 1111);
+
+        let flash_image = store.flash.clone();
+        let mut store2 = KeygateStore::init(flash_image).expect("re-init");
+        assert_eq!(store2.next_tap_seq(), 1111, "the lift survives a reboot");
+        assert_eq!(store2.append_record(1, b"next").unwrap(), 1111);
     }
 }

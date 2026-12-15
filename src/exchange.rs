@@ -188,13 +188,16 @@ pub fn build_tap_payload(
 // ============================================================================
 
 /// Parsed Ack payload matching verifier's `V2AckPayload`:
-/// `{tap_id, entry, counter_floor, time_s}`
+/// `{tap_id, entry, counter_floor, time_s, seq_floor?}`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AckPayload {
     pub tap_id: String<32>,
     pub entry: Option<RosterEntry>,
     pub counter_floor: u64,
     pub time_s: u32,
+    /// Highest tap sequence the verifier has recorded for this device
+    /// (0.6.3+). `None` on older verifiers.
+    pub seq_floor: Option<u64>,
 }
 
 /// Parse `keygate/v2/{id}/ack` JSON payload.
@@ -205,6 +208,8 @@ pub fn parse_ack_json(payload: &[u8]) -> Result<AckPayload, ExchangeError> {
         entry: Option<WireAckEntry<'a>>,
         counter_floor: u64,
         time_s: u32,
+        #[serde(default)]
+        seq_floor: Option<u64>,
     }
 
     #[derive(serde::Deserialize)]
@@ -257,6 +262,7 @@ pub fn parse_ack_json(payload: &[u8]) -> Result<AckPayload, ExchangeError> {
         entry,
         counter_floor: wire.counter_floor,
         time_s: wire.time_s,
+        seq_floor: wire.seq_floor,
     })
 }
 
@@ -692,6 +698,20 @@ mod tests {
         assert!(ack.entry.is_none());
         assert_eq!(ack.counter_floor, 10);
         assert_eq!(ack.time_s, 1700000002);
+        // Verifiers before 0.6.3 never send the field.
+        assert_eq!(ack.seq_floor, None);
+    }
+
+    #[test]
+    fn test_parse_ack_with_seq_floor() {
+        // Verifier 0.6.3+: the ack carries the highest tap sequence it has
+        // recorded for this device, so a reader whose numbering restarted can
+        // jump past ids already in the history.
+        let json = r#"{"tap_id":"keygate1:28","entry":null,"counter_floor":273,"time_s":1700000003,"seq_floor":1110}"#;
+        let ack = parse_ack_json(json.as_bytes()).unwrap();
+
+        assert_eq!(ack.seq_floor, Some(1110));
+        assert_eq!(ack.counter_floor, 273);
     }
 
     #[test]

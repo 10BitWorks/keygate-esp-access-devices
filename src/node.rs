@@ -2440,6 +2440,25 @@ async fn mqtt_runner(
                                         let _ = CONSULT_ACK_CHANNEL.try_send(ack.clone());
                                     }
 
+                                    // 2b. Adopt the verifier's sequence floor. A reader whose
+                                    // numbering restarted (or that predates the mark log) is
+                                    // behind the ids the verifier already stores, so every tap
+                                    // would collide with old history; jump past it and persist.
+                                    #[cfg(any(target_arch = "riscv32", target_arch = "xtensa"))]
+                                    if let Some(floor) = ack.seq_floor {
+                                        let mut store_guard = STORE.lock().await;
+                                        if let Some(store) = store_guard.as_mut() {
+                                            match store.set_seq_floor(floor) {
+                                                Ok(true) => blog!(
+                                                    "[v2] tap_seq floor adopted: next id {}",
+                                                    store.next_tap_seq()
+                                                ),
+                                                Ok(false) => {}
+                                                Err(e) => blog!("[v2] seq floor apply failed: {:?}", e),
+                                            }
+                                        }
+                                    }
+
                                     // 3. Advance outbox watermark ONLY on unambiguous report acks
                                     // (verifier 0.5.3+: report acks carry entry=None + counter_floor=0;
                                     // consult verdict acks always carry an entry — including late ones
