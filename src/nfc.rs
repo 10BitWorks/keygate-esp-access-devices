@@ -421,9 +421,18 @@ pub async fn health_check<I: pn532::Interface, T: CountDown<Time = fugit::Millis
     Ok([res[0], res[1], res[2], res[3]])
 }
 
-pub async fn poll_tag<I: pn532::Interface, T: CountDown<Time = fugit::MillisDurationU32>, const N: usize>(
+/// One `InListPassiveTarget` poll: 1 ISO-14443-A target at 106 kbps.
+///
+/// `Ok(None)` = no card answered. `Err` = the exchange with the PN532
+/// itself failed, so callers that need to tell "no card" from "reader
+/// error" (the Classic scan's re-activation diagnostics) do not lose it.
+pub async fn poll_tag_result<
+    I: pn532::Interface,
+    T: CountDown<Time = fugit::MillisDurationU32>,
+    const N: usize,
+>(
     pn532: &mut Pn532<I, T, N>,
-) -> Option<TagInfo> {
+) -> Result<Option<TagInfo>, pn532::Error<<I as pn532::Interface>::Error>> {
     // INLIST_ONE_ISO_A_TARGET: poll for 1 target at 106 kbps Type A.
     // 250ms matches the proven, smooth timing from the Waveshare C6 RFID reader.
     #[cfg(not(feature = "pn532-irq"))]
@@ -447,29 +456,40 @@ pub async fn poll_tag<I: pn532::Interface, T: CountDown<Time = fugit::MillisDura
         )
         .await
     };
-    if let Ok(res) = res {
-        if res.is_empty() || res[0] == 0 {
-            return None;
-        }
-
-        let atqa = u16::from_be_bytes([res[2], res[3]]);
-        let sak = res[4];
-        let uid_len = res[5] as usize;
-
-        if res.len() >= 6 + uid_len {
-            let mut uid = [0u8; 7];
-            let copy_len = uid_len.min(7);
-            uid[..copy_len].copy_from_slice(&res[6..6 + copy_len]);
-            return Some(TagInfo {
-                uid,
-                uid_len: copy_len as u8,
-                sak,
-                atqa,
-                uid_truncated: uid_len > 7,
-            });
-        }
+    let res = res?;
+    if res.is_empty() || res[0] == 0 {
+        return Ok(None);
     }
-    None
+
+    let atqa = u16::from_be_bytes([res[2], res[3]]);
+    let sak = res[4];
+    let uid_len = res[5] as usize;
+
+    if res.len() >= 6 + uid_len {
+        let mut uid = [0u8; 7];
+        let copy_len = uid_len.min(7);
+        uid[..copy_len].copy_from_slice(&res[6..6 + copy_len]);
+        return Ok(Some(TagInfo {
+            uid,
+            uid_len: copy_len as u8,
+            sak,
+            atqa,
+            uid_truncated: uid_len > 7,
+        }));
+    }
+    Ok(None)
+}
+
+/// Poll for one ISO-14443-A tag; `None` when none answers (or the exchange
+/// with the PN532 fails).
+pub async fn poll_tag<
+    I: pn532::Interface,
+    T: CountDown<Time = fugit::MillisDurationU32>,
+    const N: usize,
+>(
+    pn532: &mut Pn532<I, T, N>,
+) -> Option<TagInfo> {
+    poll_tag_result(pn532).await.ok().flatten()
 }
 
 /// Send an ISO-DEP (ISO 14443-4) APDU to a target via PN532 `InDataExchange`.

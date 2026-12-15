@@ -958,21 +958,32 @@ async fn authenticate_mifare_sector<I: pn532::Interface>(
 
 /// Bring a MIFARE Classic card back after a failed authentication. Until it
 /// is re-activated the card ignores every command, so the next key would
-/// never actually be tested. Re-activation is the same `InListPassiveTarget`
-/// the tap itself used. `false` when the card is gone or another card
-/// answered.
+/// never actually be tested. The PN532 target is released first so both
+/// ends start from a clean state — re-listing alone worked once and then
+/// failed on the next retry (front door, 2026-12-15) — and the card is
+/// listed again with the same `InListPassiveTarget` the tap itself used.
+/// `false` when the card is gone or another card answered.
 async fn reactivate_card<I: pn532::Interface>(pn: &mut Pn532<I, Pn532Delay, 300>, uid: &[u8]) -> bool {
-    for attempt in 0..2u32 {
-        if let Some(tag) = nfc::poll_tag(pn).await {
-            let len = (tag.uid_len as usize).min(tag.uid.len());
-            if &tag.uid[..len] == uid {
-                if attempt > 0 {
-                    blog!("mifare: card back on re-activation try {}", attempt + 1);
+    nfc::release_target(pn, 0).await;
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            Timer::after(Duration::from_millis(40)).await;
+        }
+        match nfc::poll_tag_result(pn).await {
+            Ok(Some(tag)) => {
+                let len = (tag.uid_len as usize).min(tag.uid.len());
+                if &tag.uid[..len] == uid {
+                    if attempt > 0 {
+                        blog!("mifare: card back on re-activation try {}", attempt + 1);
+                    }
+                    return true;
                 }
-                return true;
+                blog!("mifare: a different card answered during re-activation — stopping");
+                return false;
             }
-            blog!("mifare: a different card answered during re-activation — stopping");
-            return false;
+            // No answer yet: settle and ask again.
+            Ok(None) => {}
+            Err(e) => blog!("mifare: re-activation poll error {:?}", e),
         }
     }
     false
@@ -1127,7 +1138,7 @@ async fn scan_mifare_classic<I: pn532::Interface>(
         };
         let target = if index == 0 {
             bell::Target::Directory
-        } else if ndef_mask_has(ndef_mask, index) {
+        } else if bell::mask_has(ndef_mask, index) {
             bell::Target::Ndef
         } else {
             bell::Target::Other
@@ -1146,28 +1157,33 @@ async fn scan_mifare_classic<I: pn532::Interface>(
             SectorOutcome::Opened(attempt, len) => {
                 hint = Some(attempt);
                 if index == 0 && attempt.1 == bell::DefaultKey::Mad {
-                    ndef_mask = bell::mad_ndef_sectors(&data[..len.min(bell::MAD_BYTES)]);
-                    if ndef_mask != 0 {
-                        // Rebuild the rest of the visit order: NDEF sectors first.
-                        let mut n = 1usize;
-                        for s in 1..sector_count {
-                            if ndef_mask_has(ndef_mask, s) {
-                                order[n] = s;
-                                n += 1;
-                            }
-                        }
-                        for s in 1..sector_count {
-                            if !ndef_mask_has(ndef_mask, s) {
-                                order[n] = s;
-                                n += 1;
-                            }
-                        }
-                        next = 1;
-                        blog!(
-                            "mifare: NDEF-formatted card (MAD lists NDEF in sectors {:#x})",
-                            ndef_mask
-                        );
+                    // NDEF-formatted card: the NDEF sectors go first from
+                    // here on. The directory's bytes are logged because
+                    // formatters disagree on its exact layout.
+                    ndef_mask = bell::ndef_sectors(&data[..len.min(bell::MAD_BYTES)]);
+                    let mut mad_hex = heapless::String::<64>::new();
+                    for b in &data[..len.min(bell::MAD_BYTES)] {
+                        let _ = write!(&mut mad_hex, "{:02X}", b);
                     }
+                    let mut n = 1usize;
+                    for s in 1..sector_count {
+                        if bell::mask_has(ndef_mask, s) {
+                            order[n] = s;
+                            n += 1;
+                        }
+                    }
+                    for s in 1..sector_count {
+                        if !bell::mask_has(ndef_mask, s) {
+                            order[n] = s;
+                            n += 1;
+                        }
+                    }
+                    next = 1;
+                    blog!(
+                        "mifare: NDEF-formatted card, NDEF sectors {:#x}, sector 0 data={}",
+                        ndef_mask,
+                        mad_hex.as_str()
+                    );
                 }
             }
             SectorOutcome::Locked => {}
@@ -1177,6 +1193,10 @@ async fn scan_mifare_classic<I: pn532::Interface>(
             }
         }
     }
+
+    // Leave both ends in a clean state: the next tap (or member key) starts
+    // from a fresh activation instead of a stale, half-authenticated target.
+    nfc::release_target(pn, 0).await;
 
     if !bell_found {
         if stopped {
@@ -1194,11 +1214,6 @@ async fn scan_mifare_classic<I: pn532::Interface>(
         );
     }
     bell_found
-}
-
-/// Sector `s` is listed as NDEF in a mask from [`bell::mad_ndef_sectors`].
-fn ndef_mask_has(mask: u64, s: usize) -> bool {
-    s < 64 && mask & (1u64 << s) != 0
 }
 
 /// Inspect MIFARE Ultralight / NTAG21x. A Type 2 Tag needs no key: pages

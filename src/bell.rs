@@ -348,6 +348,21 @@ pub fn mad_ndef_sectors(mad: &[u8]) -> u64 {
     mask
 }
 
+/// Sectors to treat as the NDEF application once sector 0 has opened with
+/// the MAD key: the MAD's own list ([`mad_ndef_sectors`]) **plus sector 1,
+/// unconditionally**. Every NDEF-on-Classic formatter (Android, NXP
+/// TagWriter, NFC Tools) starts the NDEF message in sector 1, right after
+/// the directory — and not every formatter writes an AID byte the table
+/// above knows, so the directory alone must not decide this.
+pub fn ndef_sectors(mad: &[u8]) -> u64 {
+    mad_ndef_sectors(mad) | (1 << 1)
+}
+
+/// Bit `s` set in a sector mask from [`mad_ndef_sectors`] / [`ndef_sectors`].
+pub fn mask_has(mask: u64, sector: usize) -> bool {
+    sector < 64 && mask & (1u64 << sector) != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -707,5 +722,39 @@ mod tests {
         assert_eq!(mad_ndef_sectors(&mad(&[1, 15])[..16]), 0b10);
         // Sector 0 is never listed (the MAD itself lives there).
         assert_eq!(mad_ndef_sectors(&mad(&[1])) & 1, 0);
+    }
+
+    #[test]
+    fn ndef_sectors_always_includes_sector_one_once_the_mad_key_opened_sector_zero() {
+        // An NDEF-formatted card whose MAD byte the table does not know
+        // (seen on a real NFC Tools card: sector 0 opened with the MAD key,
+        // the parse found nothing): sector 1 is still the NDEF sector.
+        let unknown_layout = {
+            let mut m = heapless::Vec::<u8, 32>::new();
+            m.extend_from_slice(&[0x0F, 0x00, 0x00, 0x00, 0xE1])
+                .unwrap();
+            m.resize(32, 0x00).unwrap();
+            m
+        };
+        assert_eq!(mad_ndef_sectors(&unknown_layout), 0);
+        assert_eq!(ndef_sectors(&unknown_layout), 1 << 1);
+
+        // A known layout keeps its extra sectors and gains nothing new.
+        assert_eq!(ndef_sectors(&mad(&[1, 2])), 0b110);
+        assert_eq!(ndef_sectors(&mad(&[3])), (1 << 3) | (1 << 1));
+        assert_eq!(ndef_sectors(&[]), 1 << 1);
+    }
+
+    #[test]
+    fn mask_has_bounds() {
+        let mask = ndef_sectors(&mad(&[15]));
+        assert!(mask_has(mask, 1));
+        assert!(mask_has(mask, 15));
+        assert!(!mask_has(mask, 2));
+        assert!(!mask_has(mask, 0));
+        // Out of the mask's range never indexes out of bounds.
+        assert!(!mask_has(mask, 64));
+        assert!(!mask_has(u64::MAX, 64));
+        assert!(mask_has(u64::MAX, 63));
     }
 }
